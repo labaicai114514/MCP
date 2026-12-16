@@ -94,3 +94,54 @@ def ingest_named(project, tmp_path, specs: dict):
         return {r["original_name"]: r["item_id"] for r in conn.execute("SELECT original_name, item_id FROM item_sources")}
     finally:
         conn.close()
+
+
+def force_reject(project, item_id, reason_code="BOX_CORNER_ERROR", note=None, sub_reasons=(), reviewer="tester"):
+    import json
+
+    from atlabel.project import transaction, utc_iso
+
+    conn = project.db()
+    try:
+        now = utc_iso()
+        with transaction(conn):
+            item = conn.execute("SELECT * FROM items WHERE item_id = ?", (item_id,)).fetchone()
+            rev = conn.execute(
+                "SELECT * FROM revisions WHERE item_id = ? AND revision_no = ?",
+                (item_id, item["current_revision"]),
+            ).fetchone()
+            conn.execute(
+                "INSERT INTO reviews(item_id, revision_no, revision_hash, decision, reason_code, sub_reasons_json, "
+                "note, reviewer, created_at) VALUES(?, ?, ?, 'rejected', ?, ?, ?, ?, ?)",
+                (item_id, item["current_revision"], rev["content_hash"], reason_code, json.dumps(list(sub_reasons)), note, reviewer, now),
+            )
+            conn.execute(
+                "UPDATE items SET status = 'rework', rejection_count = rejection_count + 1, updated_at = ? WHERE item_id = ?",
+                (now, item_id),
+            )
+    finally:
+        conn.close()
+
+
+def claim_first(project, tmp_path, name="img.jpg", w=1280, h=1024, color=(20, 30, 40)):
+    ids = ingest_named(project, tmp_path, {name: (w, h, color)})
+    item_id = ids[name]
+    claim = workflow_claim(project, kind="auto", limit=1)
+    assert len(claim) == 1 and claim[0]["item_id"] == item_id
+    return item_id, claim[0]["claim_id"]
+
+
+def workflow_claim(project, kind="auto", limit=1):
+    from atlabel.workflow import claim_items
+
+    return claim_items(project, kind=kind, limit=limit)["claims"]
+
+
+def view_all(project, item_id, claim_id):
+    from atlabel.workflow import get_scan_plan, view_image
+
+    plan = get_scan_plan(project, item_id)
+    view_image(project, item_id, claim_id)
+    for tile in plan["tiles"]:
+        view_image(project, item_id, claim_id, region=tile["region"], max_side=plan["preset"]["return_long_side"])
+    return plan

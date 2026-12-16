@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import sqlite3
@@ -528,5 +529,413 @@ def view_image(
             ),
         }
         return payload, rendered.data
+    finally:
+        conn.close()
+
+
+def _review_dict(r: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": r["id"],
+        "item_id": r["item_id"],
+        "revision_no": r["revision_no"],
+        "revision_hash": r["revision_hash"],
+        "decision": r["decision"],
+        "reason_code": r["reason_code"],
+        "sub_reasons": json.loads(r["sub_reasons_json"]),
+        "note": r["note"],
+        "reviewer": r["reviewer"],
+        "created_at": r["created_at"],
+    }
+
+
+def _resolve_or_error(
+    raw_objects: Sequence[Mapping[str, Any]] | None,
+    views: Mapping[str, tuple[float, float, float, float]],
+) -> list[ResolvedObject]:
+    if raw_objects is None:
+        return []
+    if not isinstance(raw_objects, (list, tuple)):
+        raise AppError("OBJECT_INVALID", "objects must be a list of armor objects", {})
+    try:
+        return resolve_objects(raw_objects, views)
+    except ContractError as exc:
+        raise AppError(exc.code, exc.message, exc.details) from exc
+
+
+def _object_long_px(obj: ResolvedObject, width: int, height: int) -> float:
+    return max(obj.w * width, obj.h * height)
+
+
+def _zoom_status(
+    obj: ResolvedObject, width: int, height: int, views: Sequence[dict[str, Any]], config: ProjectConfig
+) -> dict[str, Any]:
+    long_px = _object_long_px(obj, width, height)
+    margin_px = config.small_object_margin * long_px
+    x0 = max(0.0, obj.bbox[0] * width - margin_px)
+    y0 = max(0.0, obj.bbox[1] * height - margin_px)
+    x1 = min(float(width), obj.bbox[2] * width + margin_px)
+    y1 = min(float(height), obj.bbox[3] * height + margin_px)
+    required = long_px < config.small_object_px
+    info: dict[str, Any] = {
+        "object_long_px": round(long_px, 3),
+        "required": required,
+        "ok": True,
+        "min_view_px": config.small_object_min_view_px,
+        "min_region": [x0 / width, y0 / height, x1 / width, y1 / height],
+        "min_region_px": [round(x0, 3), round(y0, 3), round(x1, 3), round(y1, 3)],
+        "best_view_long_px": 0.0,
+        "qualifying_view_ids": [],
+    }
+    if not required:
+        return info
+    tol = 1.0  # 区域按整数像素请求，允许 1px 取整误差
+    qualifying: list[str] = []
+    best = 0.0
+    for v in views:
+        vx0, vy0, vx1, vy1 = v["region_px"]
+        if not (vx0 <= x0 + tol and vy0 <= y0 + tol and vx1 >= x1 - tol and vy1 >= y1 - tol):
+            continue
+        sx = v["out_width"] / float(vx1 - vx0)
+        sy = v["out_height"] / float(vy1 - vy0)
+        view_long = max(obj.w * width * sx, obj.h * height * sy)
+        best = max(best, view_long)
+        if view_long >= config.small_object_min_view_px - 1e-6:
+            qualifying.append(v["view_id"])
+    info["best_view_long_px"] = round(best, 3)
+    info["qualifying_view_ids"] = qualifying
+    info["ok"] = bool(qualifying)
+    return info
+
+
+def _zoom_report(
+    objects: Sequence[ResolvedObject], width: int, height: int,
+    views: Sequence[dict[str, Any]], config: ProjectConfig,
+) -> list[dict[str, Any]]:
+    report = []
+    for idx, obj in enumerate(objects):
+        info = _zoom_status(obj, width, height, views, config)
+        info["object_index"] = idx
+        report.append(info)
+    return report
+
+
+def _preview_gate(conn: sqlite3.Connection, claim_id: str, digest: str) -> tuple[bool, dict[str, Any]]:
+    row = conn.execute("SELECT * FROM previews WHERE claim_id = ? ORDER BY id DESC LIMIT 1", (claim_id,)).fetchone()
+    if row is None:
+        return False, {"reason": "NO_PREVIEW", "preview_digest": None, "ok": False}
+    info = {
+        "reason": None,
+        "preview_digest": row["objects_digest"],
+        "ok": bool(row["ok"]),
+        "created_at": row["created_at"],
+        "last_preview_errors": json.loads(row["result_json"]).get("errors", []),
+    }
+    if not row["ok"]:
+        info["reason"] = "LAST_PREVIEW_HAD_ERRORS"
+        return False, info
+    if row["objects_digest"] != digest:
+        info["reason"] = "OBJECTS_CHANGED_SINCE_PREVIEW"
+        return False, info
+    return True, info
+
+
+def _request_digest(item_id: str, claim_id: str, expected_revision: int, objects: Any, notes: str | None) -> str:
+    payload = {
+        "item_id": item_id,
+        "claim_id": claim_id,
+        "expected_revision": expected_revision,
+        "objects": objects,
+        "notes": notes,
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def preview_annotation(
+    project: Project, item_id: str, claim_id: str, objects: Sequence[Mapping[str, Any]] | None
+) -> tuple[dict[str, Any], bytes]:
+    cfg = project.config
+    conn = project.db()
+    try:
+        item = _item_or_404(conn, item_id)
+        _require_claim(conn, item_id, claim_id, _now())
+        width, height = item["width"], item["height"]
+        views = _claim_views(conn, claim_id, item_id)
+        view_map = {v["view_id"]: tuple(v["region"]) for v in views}
+        resolved = _resolve_or_error(objects, view_map)
+        errors, warnings = validate_geometry(resolved, width, height)
+        digest = objects_digest(resolved)
+        zoom = _zoom_report(resolved, width, height, views, cfg)
+        small_failures = [z for z in zoom if z["required"] and not z["ok"]]
+        img = open_canonical(project.image_path(item["rel_path"]))
+        rendered = render_preview(img, resolved, cfg.view_default_max_side, width, height)
+        ok = not errors
+        obj_dump = [o.model_dump(mode="json") for o in resolved]
+        result_meta = {"objects_digest": digest, "errors": errors, "warnings": warnings}
+        with transaction(conn):
+            now = _now()
+            _expire_leases(conn, now)
+            claim = _require_claim(conn, item_id, claim_id, now)
+            conn.execute(
+                "INSERT INTO previews(item_id, claim_id, objects_json, objects_digest, ok, result_json, created_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (item_id, claim_id, json.dumps(obj_dump, ensure_ascii=False), digest, int(ok),
+                 json.dumps(result_meta, ensure_ascii=False), utc_iso(now)),
+            )
+            conn.execute("UPDATE claims SET lease_expires_at = ? WHERE claim_id = ?", (now + claim["lease_seconds"], claim_id))
+            record_event(
+                conn, "preview_rendered", item_id=item_id, claim_id=claim_id,
+                payload={"objects_digest": digest, "ok": ok, "errors": len(errors), "warnings": len(warnings)}, ts=now,
+            )
+            coverage = _coverage(conn, item_id, claim_id, width, height, project)
+        can_submit = ok and coverage["coverage_complete"] and not small_failures
+        payload = {
+            "ok": True,
+            "item_id": item_id,
+            "claim_id": claim_id,
+            "preview_digest": digest,
+            "objects_digest": digest,
+            "objects": obj_dump,
+            "pixel_size": [width, height],
+            "out_width": rendered.width,
+            "out_height": rendered.height,
+            "errors": errors,
+            "warnings": warnings,
+            "evidence": {
+                "coverage_complete": coverage["coverage_complete"],
+                "tiles_missing": coverage["tiles_missing"],
+                "small_objects_ok": not small_failures,
+                "insufficient_zoom": small_failures,
+                "preview_ok": ok,
+                "can_submit": can_submit,
+            },
+            "can_submit": can_submit,
+            "note": "整图坐标叠加预览：核对对象编号、颜色/车型文字、LT/LB/RB/RT 与框。提交对象必须与 preview_digest 一致；改动任何对象后重新预览。",
+        }
+        return payload, rendered.data
+    finally:
+        conn.close()
+
+
+def submit_annotation(
+    project: Project,
+    item_id: str,
+    claim_id: str,
+    expected_revision: int,
+    submission_id: str,
+    objects: Sequence[Mapping[str, Any]] | None,
+    notes: str | None = None,
+) -> dict[str, Any]:
+    cfg = project.config
+    if not isinstance(submission_id, str) or not (1 <= len(submission_id) <= 128):
+        raise AppError("INVALID_ARGUMENT", "submission_id must be a non-empty string of at most 128 chars", {"submission_id": submission_id}, fix="use a fresh unique submission_id per submit attempt")
+    if not isinstance(expected_revision, int) or isinstance(expected_revision, bool) or expected_revision < 0:
+        raise AppError("INVALID_ARGUMENT", "expected_revision must be a non-negative integer", {"expected_revision": expected_revision}, fix="use item.current_revision (0 for the first submission)")
+    if notes is not None and not isinstance(notes, str):
+        raise AppError("INVALID_ARGUMENT", "notes must be a string or null", {})
+    if notes is not None and len(notes) > 4000:
+        raise AppError("INVALID_ARGUMENT", "notes must be at most 4000 chars", {})
+    raw = [] if objects is None else objects
+    if not isinstance(raw, (list, tuple)):
+        raise AppError("OBJECT_INVALID", "objects must be a list of armor objects", {})
+    request_digest = _request_digest(item_id, claim_id, expected_revision, raw, notes)
+    conn = project.db()
+    try:
+        with transaction(conn):
+            existing = conn.execute("SELECT * FROM submissions WHERE submission_id = ?", (submission_id,)).fetchone()
+            if existing is not None:
+                if existing["claim_id"] == claim_id and existing["request_digest"] == request_digest:
+                    return json.loads(existing["response_json"])
+                raise AppError(
+                    "SUBMISSION_CONFLICT",
+                    f"submission_id {submission_id!r} was already used for different content",
+                    {"submission_id": submission_id},
+                )
+            now = _now()
+            _expire_leases(conn, now)
+            item = _item_or_404(conn, item_id)
+            claim = _require_claim(conn, item_id, claim_id, now)
+            expected_status = "in_progress" if claim["task_type"] == "first" else "in_progress_rework"
+            if item["status"] != expected_status:
+                raise AppError(
+                    "CLAIM_LOST",
+                    f"item {item_id!r} status {item['status']!r} no longer matches claim task {claim['task_type']!r}",
+                    {"item_id": item_id, "status": item["status"], "task_type": claim["task_type"]},
+                )
+            if expected_revision != item["current_revision"]:
+                raise AppError(
+                    "STALE_REVISION",
+                    f"expected_revision {expected_revision} != current_revision {item['current_revision']}",
+                    {"expected_revision": expected_revision, "current_revision": item["current_revision"]},
+                )
+            views = _claim_views(conn, claim_id, item_id)
+            view_map = {v["view_id"]: tuple(v["region"]) for v in views}
+            resolved = _resolve_or_error(raw, view_map)
+            width, height = item["width"], item["height"]
+            errors, warnings = validate_geometry(resolved, width, height)
+            if errors:
+                raise AppError("GEOMETRY_INVALID", "annotation geometry validation failed", {"errors": errors})
+            coverage = _coverage(conn, item_id, claim_id, width, height, project)
+            if not coverage["coverage_complete"]:
+                raise AppError(
+                    "COVERAGE_INCOMPLETE",
+                    "view the full image and every required tile for this claim before submitting",
+                    {
+                        "full_viewed": coverage["full_viewed"],
+                        "tiles_missing": coverage["tiles_missing"],
+                        "missing_tiles": coverage["missing_tiles"],
+                    },
+                )
+            zoom = _zoom_report(resolved, width, height, views, cfg)
+            failures = [z for z in zoom if z["required"] and not z["ok"]]
+            if failures:
+                raise AppError(
+                    "INSUFFICIENT_ZOOM",
+                    "small object(s) require a qualifying zoomed view of this claim before submitting",
+                    {
+                        "objects": failures,
+                        "small_object_px": cfg.small_object_px,
+                        "min_view_px": cfg.small_object_min_view_px,
+                        "margin": cfg.small_object_margin,
+                    },
+                    fix="对 details.objects 中每个对象，用 view_image 请求 min_region（或更大并仍满足边距的区域）与 max_side=1600，然后用新 view_id 提交角点",
+                )
+            digest = objects_digest(resolved)
+            preview_ok, preview_info = _preview_gate(conn, claim_id, digest)
+            if not preview_ok:
+                raise AppError(
+                    "PREVIEW_REQUIRED",
+                    "the last successful preview_annotation does not match the objects being submitted",
+                    {"preview": preview_info, "submitted_digest": digest},
+                    fix="调用 preview_annotation(objects=当前对象) 并确认 errors 为空后再提交",
+                )
+            revision_no = item["current_revision"] + 1
+            obj_dump = [o.model_dump(mode="json") for o in resolved]
+            label_text = format_label_file(resolved)
+            created = utc_iso(now)
+            parent = item["current_revision"] or None
+            content_hash = hashlib.sha256(
+                json.dumps(
+                    {
+                        "item_id": item_id,
+                        "revision_no": revision_no,
+                        "objects_digest": digest,
+                        "notes": notes or "",
+                        "guideline_version": cfg.guideline_version,
+                        "parent_revision": parent,
+                    },
+                    sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                ).encode("utf-8")
+            ).hexdigest()
+            conn.execute(
+                "INSERT INTO revisions(item_id, revision_no, objects_json, objects_digest, label_text, warnings_json, "
+                "notes, guideline_version, parent_revision, content_hash, actor, model, run_id, created_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    item_id, revision_no, json.dumps(obj_dump, ensure_ascii=False), digest, label_text,
+                    json.dumps(warnings, ensure_ascii=False), notes, cfg.guideline_version, parent, content_hash,
+                    claim["actor"], claim["model"], claim["run_id"], created,
+                ),
+            )
+            conn.execute(
+                "UPDATE items SET status = 'pending_review', current_revision = ?, updated_at = ? WHERE item_id = ?",
+                (revision_no, created, item_id),
+            )
+            conn.execute(
+                "UPDATE claims SET status = 'submitted', closed_at = ? WHERE claim_id = ?", (created, claim_id)
+            )
+            response = {
+                "ok": True,
+                "item_id": item_id,
+                "claim_id": claim_id,
+                "revision_no": revision_no,
+                "status": "pending_review",
+                "objects_digest": digest,
+                "objects": obj_dump,
+                "warnings": warnings,
+                "label_lines": label_text.splitlines(),
+                "revision_hash": content_hash,
+                "notes": notes,
+                "submitted_at": created,
+            }
+            conn.execute(
+                "INSERT INTO submissions(submission_id, item_id, claim_id, request_digest, response_json, revision_no, created_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (submission_id, item_id, claim_id, request_digest, json.dumps(response, ensure_ascii=False), revision_no, created),
+            )
+            record_event(
+                conn, "submitted", item_id=item_id, claim_id=claim_id,
+                payload={"revision_no": revision_no, "objects_digest": digest, "object_count": len(resolved),
+                         "warnings": len(warnings), "submission_id": submission_id},
+                ts=now,
+            )
+            return response
+    finally:
+        conn.close()
+
+
+def confirm_discard(
+    project: Project, item_id: str, claim_id: str, reason_code: str, note: str | None = None
+) -> dict[str, Any]:
+    if reason_code not in DISCARD_REASONS:
+        raise AppError("INVALID_ARGUMENT", f"reason_code must be one of {list(DISCARD_REASONS)}", {"reason_code": reason_code}, fix="choose one of " + ", ".join(DISCARD_REASONS))
+    if note is not None and (not isinstance(note, str) or len(note) > 2000):
+        raise AppError("INVALID_ARGUMENT", "note must be a string of at most 2000 chars", {})
+    if reason_code == "OTHER" and not (note and note.strip()):
+        raise AppError("INVALID_ARGUMENT", "note is required when reason_code is OTHER", {"reason_code": reason_code})
+    conn = project.db()
+    try:
+        with transaction(conn):
+            now = _now()
+            _expire_leases(conn, now)
+            item = _item_or_404(conn, item_id)
+            claim = _require_claim(conn, item_id, claim_id, now)
+            if claim["task_type"] != "rework" or item["status"] != "in_progress_rework":
+                raise AppError(
+                    "DISCARD_NOT_ALLOWED",
+                    "confirm_discard is only available on a rework claim of an item rejected by a human",
+                    {"task_type": claim["task_type"], "status": item["status"]},
+                    fix="first-pass items must submit an annotation (objects=[] if empty); discard is decided after human rejection",
+                )
+            latest = conn.execute(
+                "SELECT * FROM reviews WHERE item_id = ? AND decision = 'rejected' ORDER BY id DESC LIMIT 1", (item_id,)
+            ).fetchone()
+            if latest is None or latest["reason_code"] != "IMAGE_UNUSABLE":
+                raise AppError(
+                    "DISCARD_NOT_ALLOWED",
+                    "latest human rejection does not include IMAGE_UNUSABLE (图片不可用); submit a corrected revision instead",
+                    {"latest_rejection": _review_dict(latest) if latest is not None else None},
+                    fix="若二次审查新发现图片缺陷，请在 submit_annotation 的 notes 中说明并交回人工按图片不可用重新判定",
+                )
+            coverage = _coverage(conn, item_id, claim_id, item["width"], item["height"], project)
+            if not coverage["coverage_complete"]:
+                raise AppError(
+                    "COVERAGE_INCOMPLETE",
+                    "rework discard requires viewing the full image and every required tile again for this claim",
+                    {
+                        "full_viewed": coverage["full_viewed"],
+                        "tiles_missing": coverage["tiles_missing"],
+                        "missing_tiles": coverage["missing_tiles"],
+                    },
+                )
+            created = utc_iso(now)
+            conn.execute(
+                "UPDATE items SET status = 'discarded', discard_reason = ?, discard_note = ?, updated_at = ? WHERE item_id = ?",
+                (reason_code, note, created, item_id),
+            )
+            conn.execute("UPDATE claims SET status = 'discarded', closed_at = ? WHERE claim_id = ?", (created, claim_id))
+            record_event(
+                conn, "discarded", item_id=item_id, claim_id=claim_id,
+                payload={"reason_code": reason_code, "note": note, "latest_review_id": latest["id"]}, ts=now,
+            )
+            return {
+                "ok": True,
+                "item_id": item_id,
+                "claim_id": claim_id,
+                "status": "discarded",
+                "reason_code": reason_code,
+                "note": note,
+                "discarded_at": created,
+            }
     finally:
         conn.close()
