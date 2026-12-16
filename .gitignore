@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.playwright/
+playwright-report/
+test-results/
+test-artifacts/
+store/
+exports/
+*.db
+*.db-wal
+*.db-shm
+.env

@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "atlabel"
+version = "0.1.0"
+description = "Agent-driven armor annotation MCP service aligned with armor-ulm"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.30,<1",
+  "pydantic>=2.7,<3",
+  "pillow>=10,<13",
+  "numpy>=1.26,<3",
+  "pyyaml>=6,<7",
+  "httpx>=0.27,<1",
+  "mcp>=2.3,<3",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10", "pytest-asyncio>=0.23,<1", "playwright>=1.45,<2"]
+
+[project.scripts]
+atlabel = "atlabel.cli:main"
+atlabel-mcp = "atlabel.mcp_server:main_stdio"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+markers = [
+  "e2e: browser tests that need Playwright Chromium",
+  "upstream: optional compatibility checks against an external armor-ulm checkout",
+]
