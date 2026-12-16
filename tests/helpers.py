@@ -145,3 +145,39 @@ def view_all(project, item_id, claim_id):
     for tile in plan["tiles"]:
         view_image(project, item_id, claim_id, region=tile["region"], max_side=plan["preset"]["return_long_side"])
     return plan
+
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def running_server(app):
+    """Run an ASGI app under uvicorn in a background thread and yield its base URL."""
+    import socket
+    import threading
+    import time
+
+    import uvicorn
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", lifespan="on")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, name="atlabel-test-uvicorn", daemon=True)
+    thread.start()
+    deadline = time.time() + 20.0
+    while time.time() < deadline:
+        if getattr(server, "started", False):
+            break
+        if not thread.is_alive():
+            raise RuntimeError("uvicorn exited before startup")
+        time.sleep(0.05)
+    else:
+        raise RuntimeError("uvicorn did not start within 20s")
+    try:
+        yield "http://127.0.0.1:" + str(port)
+    finally:
+        server.should_exit = True
+        thread.join(timeout=15.0)

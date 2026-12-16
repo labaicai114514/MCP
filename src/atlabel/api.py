@@ -84,6 +84,32 @@ def _with_image(payload: dict[str, Any], image_bytes: bytes) -> dict[str, Any]:
     return out
 
 
+def schema_payload() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "contract_version": CONTRACT_VERSION,
+        "object_schema": ArmorInput.model_json_schema(),
+        "object_example": {
+            "color_id": 0,
+            "vehicle_id": 5,
+            "view_id": "optional-view-id-from-view_image",
+            "corners": [
+                {"x": 0.493350, "y": 0.345232, "v": 2},
+                {"x": 0.493089, "y": 0.353181, "v": 2},
+                {"x": 0.508384, "y": 0.353623, "v": 2},
+                {"x": 0.508471, "y": 0.345461, "v": 2},
+            ],
+        },
+        "colors": {str(k): {"name": COLOR_NAMES[k], "zh": COLOR_NAMES_ZH[k]} for k in COLOR_NAMES},
+        "vehicles": {str(k): {"name": VEHICLE_NAMES[k], "zh": VEHICLE_NAMES_ZH[k]} for k in VEHICLE_NAMES},
+        "corner_order": list(CORNER_NAMES),
+        "review_reasons": list(REVIEW_REASONS),
+        "image_unusable_sub_reasons": list(IMAGE_UNUSABLE_SUBREASONS),
+        "discard_reasons": list(DISCARD_REASONS),
+        "error_codes": {code: {"message": msg, "http_status": http} for code, (msg, http) in ERROR_CODES.items()},
+    }
+
+
 def create_app(project: Project, *, mount_mcp: bool = True, web_dir: str | Path | None = None) -> FastAPI:
     mcp_server = None
     mcp_app = None
@@ -133,29 +159,7 @@ def create_app(project: Project, *, mount_mcp: bool = True, web_dir: str | Path 
 
     @app.get("/api/schema")
     def schema() -> dict[str, Any]:
-        return {
-            "ok": True,
-            "contract_version": CONTRACT_VERSION,
-            "object_schema": ArmorInput.model_json_schema(),
-            "object_example": {
-                "color_id": 0,
-                "vehicle_id": 5,
-                "view_id": "optional-view-id-from-view_image",
-                "corners": [
-                    {"x": 0.493350, "y": 0.345232, "v": 2},
-                    {"x": 0.493089, "y": 0.353181, "v": 2},
-                    {"x": 0.508384, "y": 0.353623, "v": 2},
-                    {"x": 0.508471, "y": 0.345461, "v": 2},
-                ],
-            },
-            "colors": {str(k): {"name": COLOR_NAMES[k], "zh": COLOR_NAMES_ZH[k]} for k in COLOR_NAMES},
-            "vehicles": {str(k): {"name": VEHICLE_NAMES[k], "zh": VEHICLE_NAMES_ZH[k]} for k in VEHICLE_NAMES},
-            "corner_order": list(CORNER_NAMES),
-            "review_reasons": list(REVIEW_REASONS),
-            "image_unusable_sub_reasons": list(IMAGE_UNUSABLE_SUBREASONS),
-            "discard_reasons": list(DISCARD_REASONS),
-            "error_codes": {code: {"message": msg, "http_status": http} for code, (msg, http) in ERROR_CODES.items()},
-        }
+        return schema_payload()
 
     @app.get("/api/items")
     def list_items(
