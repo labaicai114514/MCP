@@ -939,3 +939,343 @@ def confirm_discard(
             }
     finally:
         conn.close()
+
+
+def _next_review_item(conn: sqlite3.Connection) -> str | None:
+    row = conn.execute(
+        "SELECT item_id FROM items WHERE status = 'pending_review' "
+        "ORDER BY (CASE WHEN rejection_count > 0 THEN 0 ELSE 1 END) ASC, updated_at ASC, item_id ASC LIMIT 1"
+    ).fetchone()
+    return row["item_id"] if row is not None else None
+
+
+def review_item(
+    project: Project,
+    item_id: str,
+    decision: str,
+    reason_code: str | None = None,
+    sub_reasons: Sequence[str] | None = None,
+    note: str | None = None,
+    reviewer: str = "local",
+    expected_revision: int | None = None,
+) -> dict[str, Any]:
+    if decision not in ("accepted", "rejected"):
+        raise AppError("INVALID_REVIEW", "decision must be accepted or rejected", {"decision": decision})
+    if not isinstance(reviewer, str) or not reviewer.strip():
+        raise AppError("INVALID_REVIEW", "reviewer name is required", {"reviewer": reviewer})
+    reviewer = reviewer.strip()[:80]
+    if note is not None and (not isinstance(note, str) or len(note) > 1000):
+        raise AppError("INVALID_REVIEW", "note must be a string of at most 1000 chars", {})
+    subs = list(sub_reasons or [])
+    if decision == "accepted":
+        reason_code = None
+        subs = []
+    else:
+        if reason_code not in REVIEW_REASONS:
+            raise AppError(
+                "INVALID_REVIEW", f"reason_code must be one of {list(REVIEW_REASONS)}",
+                {"reason_code": reason_code}, fix="choose a rejection reason from the guideline",
+            )
+        for s in subs:
+            if s not in IMAGE_UNUSABLE_SUBREASONS:
+                raise AppError("INVALID_REVIEW", f"unknown sub_reason {s!r}", {"sub_reasons": subs})
+        if subs and reason_code != "IMAGE_UNUSABLE":
+            raise AppError("INVALID_REVIEW", "sub_reasons are only allowed with IMAGE_UNUSABLE", {"reason_code": reason_code, "sub_reasons": subs})
+        subs = list(dict.fromkeys(subs))
+    conn = project.db()
+    try:
+        with transaction(conn):
+            now = _now()
+            _expire_leases(conn, now)
+            item = _item_or_404(conn, item_id)
+            if item["status"] != "pending_review":
+                raise AppError(
+                    "REVIEW_CONFLICT", f"item is {item['status']!r}, not pending_review; refresh the queue and item",
+                    {"item_id": item_id, "status": item["status"]},
+                )
+            if expected_revision is not None and expected_revision != item["current_revision"]:
+                raise AppError(
+                    "REVIEW_CONFLICT", "revision changed since the page loaded; refresh and review the latest revision",
+                    {"expected_revision": expected_revision, "current_revision": item["current_revision"]},
+                )
+            rev = conn.execute(
+                "SELECT * FROM revisions WHERE item_id = ? AND revision_no = ?", (item_id, item["current_revision"])
+            ).fetchone()
+            if rev is None:
+                raise AppError("INTERNAL", "current revision is missing for pending_review item")
+            created = utc_iso(now)
+            cur = conn.execute(
+                "INSERT INTO reviews(item_id, revision_no, revision_hash, decision, reason_code, sub_reasons_json, "
+                "note, reviewer, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (item_id, rev["revision_no"], rev["content_hash"], decision, reason_code,
+                 json.dumps(subs, ensure_ascii=False), note, reviewer, created),
+            )
+            review_id = int(cur.lastrowid)
+            rejection_count = int(item["rejection_count"])
+            if decision == "accepted":
+                new_status = "accepted"
+                conn.execute(
+                    "UPDATE items SET status = 'accepted', accepted_revision = ?, updated_at = ? WHERE item_id = ?",
+                    (rev["revision_no"], created, item_id),
+                )
+                record_event(
+                    conn, "accepted", item_id=item_id,
+                    payload={"review_id": review_id, "revision_no": rev["revision_no"],
+                             "revision_hash": rev["content_hash"], "reviewer": reviewer},
+                    ts=now,
+                )
+            else:
+                rejection_count += 1
+                new_status = "parked" if rejection_count > project.config.rework_limit else "rework"
+                conn.execute(
+                    "UPDATE items SET status = ?, rejection_count = ?, updated_at = ? WHERE item_id = ?",
+                    (new_status, rejection_count, created, item_id),
+                )
+                record_event(
+                    conn, "rejected", item_id=item_id,
+                    payload={"review_id": review_id, "revision_no": rev["revision_no"],
+                             "revision_hash": rev["content_hash"], "reason_code": reason_code,
+                             "sub_reasons": subs, "note": note, "reviewer": reviewer,
+                             "rejection_count": rejection_count, "next_status": new_status},
+                    ts=now,
+                )
+                if new_status == "parked":
+                    record_event(
+                        conn, "parked", item_id=item_id,
+                        payload={"rejection_count": rejection_count, "rework_limit": project.config.rework_limit},
+                        ts=now,
+                    )
+            next_item = _next_review_item(conn)
+        return {
+            "ok": True,
+            "review_id": review_id,
+            "item_id": item_id,
+            "decision": decision,
+            "status": new_status,
+            "revision_no": rev["revision_no"],
+            "revision_hash": rev["content_hash"],
+            "reason_code": reason_code,
+            "sub_reasons": subs,
+            "note": note,
+            "reviewer": reviewer,
+            "rejection_count": rejection_count,
+            "next_item_id": next_item,
+            "reviewed_at": created,
+        }
+    finally:
+        conn.close()
+
+
+def _item_listing(conn: sqlite3.Connection, item: sqlite3.Row) -> dict[str, Any]:
+    flags = json.loads(item["flags_json"])
+    sources = [
+        {"source_name": s["source_name"], "member_path": s["member_path"], "original_name": s["original_name"]}
+        for s in conn.execute(
+            "SELECT source_name, member_path, original_name FROM item_sources WHERE item_id = ? ORDER BY id",
+            (item["item_id"],),
+        ).fetchall()
+    ]
+    rev = None
+    if item["current_revision"] > 0:
+        rev = conn.execute(
+            "SELECT * FROM revisions WHERE item_id = ? AND revision_no = ?",
+            (item["item_id"], item["current_revision"]),
+        ).fetchone()
+    objects = json.loads(rev["objects_json"]) if rev is not None else []
+    warnings = json.loads(rev["warnings_json"]) if rev is not None else []
+    latest_rejection = conn.execute(
+        "SELECT * FROM reviews WHERE item_id = ? AND decision = 'rejected' ORDER BY id DESC LIMIT 1",
+        (item["item_id"],),
+    ).fetchone()
+    return {
+        "item_id": item["item_id"],
+        "status": item["status"],
+        "width": item["width"],
+        "height": item["height"],
+        "flags": flags,
+        "split": item["split"],
+        "group_key": item["group_key"],
+        "split_basis": item["split_basis"],
+        "current_revision": item["current_revision"],
+        "accepted_revision": item["accepted_revision"],
+        "rejection_count": item["rejection_count"],
+        "is_rework": item["rejection_count"] > 0,
+        "object_count": len(objects),
+        "is_empty": len(objects) == 0,
+        "warnings_count": len(warnings),
+        "warnings": warnings,
+        "notes": rev["notes"] if rev is not None else None,
+        "latest_rejection": _review_dict(latest_rejection) if latest_rejection is not None else None,
+        "sources": sources,
+        "original_name": sources[0]["original_name"] if sources else "",
+        "discard_reason": item["discard_reason"],
+        "created_at": item["created_at"],
+        "updated_at": item["updated_at"],
+    }
+
+
+def list_items(
+    project: Project,
+    status: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    flag: str | None = None,
+    source: str | None = None,
+    round_filter: str | None = None,
+    has_warnings: bool | None = None,
+    is_empty: bool | None = None,
+) -> dict[str, Any]:
+    if status is not None and status not in STATUSES:
+        raise AppError("INVALID_ARGUMENT", f"status must be one of {list(STATUSES)}", {"status": status})
+    if not isinstance(limit, int) or isinstance(limit, bool) or not (1 <= limit <= 200):
+        raise AppError("INVALID_ARGUMENT", "limit must be an integer in [1, 200]", {"limit": limit})
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        raise AppError("INVALID_ARGUMENT", "offset must be a non-negative integer", {"offset": offset})
+    if flag not in (None, "LOW_RES", "HIGH_RES", "EXTREME_ASPECT"):
+        raise AppError("INVALID_ARGUMENT", "flag must be LOW_RES, HIGH_RES or EXTREME_ASPECT", {"flag": flag})
+    if round_filter not in (None, "first", "rework"):
+        raise AppError("INVALID_ARGUMENT", "round must be first or rework", {"round": round_filter})
+    conn = project.db()
+    try:
+        sql = "SELECT * FROM items"
+        args: list[Any] = []
+        if status is not None:
+            sql += " WHERE status = ?"
+            args.append(status)
+        sql += (
+            " ORDER BY (CASE WHEN status = 'pending_review' AND rejection_count > 0 THEN 0 "
+            "WHEN status = 'pending_review' THEN 1 ELSE 2 END) ASC, updated_at ASC, item_id ASC"
+        )
+        raw_items = conn.execute(sql, args).fetchall()
+        entries = [_item_listing(conn, item) for item in raw_items]
+        needle = source.strip().lower() if isinstance(source, str) and source.strip() else None
+        filtered: list[dict[str, Any]] = []
+        for entry in entries:
+            if flag is not None and flag not in entry["flags"]:
+                continue
+            if round_filter == "first" and entry["is_rework"]:
+                continue
+            if round_filter == "rework" and not entry["is_rework"]:
+                continue
+            if has_warnings is not None and (entry["warnings_count"] > 0) != has_warnings:
+                continue
+            if is_empty is not None and entry["is_empty"] != is_empty:
+                continue
+            if needle is not None:
+                haystack = " ".join(
+                    [entry["original_name"]] + [f"{s['source_name']} {s['member_path']} {s['original_name']}" for s in entry["sources"]]
+                ).lower()
+                if needle not in haystack:
+                    continue
+            filtered.append(entry)
+        page = filtered[offset: offset + limit]
+        counts = _status_counts(conn)
+    finally:
+        conn.close()
+    return {
+        "ok": True,
+        "total": len(filtered),
+        "limit": limit,
+        "offset": offset,
+        "counts": counts,
+        "items": page,
+        "filters": {
+            "status": status, "flag": flag, "source": source, "round": round_filter,
+            "has_warnings": has_warnings, "is_empty": is_empty,
+        },
+    }
+
+
+def queue_stats(project: Project) -> dict[str, Any]:
+    conn = project.db()
+    try:
+        counts = _status_counts(conn)
+        active = conn.execute(
+            "SELECT COUNT(*) FROM claims WHERE status = 'active' AND lease_expires_at > ?", (_now(),)
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    return {
+        "ok": True,
+        "total": sum(counts.values()),
+        "counts": counts,
+        "pending_review": counts["pending_review"],
+        "rework_waiting": counts["rework"],
+        "claimable_first": counts["queued"],
+        "claimed": counts["in_progress"] + counts["in_progress_rework"],
+        "active_claims": int(active),
+    }
+
+
+def statistics(project: Project) -> dict[str, Any]:
+    conn = project.db()
+    try:
+        by_status = _status_counts(conn)
+        by_split = {"train": 0, "val": 0}
+        for r in conn.execute("SELECT split, COUNT(*) AS n FROM items GROUP BY split"):
+            by_split[r["split"]] = int(r["n"])
+        by_flags = {"LOW_RES": 0, "HIGH_RES": 0, "EXTREME_ASPECT": 0}
+        by_basis = {"group_ranges": 0, "file_hash": 0}
+        for r in conn.execute("SELECT flags_json, split_basis FROM items"):
+            for f in json.loads(r["flags_json"]):
+                by_flags[f] = by_flags.get(f, 0) + 1
+            by_basis[r["split_basis"]] = by_basis.get(r["split_basis"], 0) + 1
+        revisions_total = int(conn.execute("SELECT COUNT(*) FROM revisions").fetchone()[0])
+        rev_first = int(conn.execute("SELECT COUNT(*) FROM revisions WHERE revision_no = 1").fetchone()[0])
+        rev_rework = int(conn.execute("SELECT COUNT(*) FROM revisions WHERE revision_no > 1").fetchone()[0])
+        reviews_total = int(conn.execute("SELECT COUNT(*) FROM reviews").fetchone()[0])
+        accepted_reviews = int(conn.execute("SELECT COUNT(*) FROM reviews WHERE decision = 'accepted'").fetchone()[0])
+        rejected_reviews = int(conn.execute("SELECT COUNT(*) FROM reviews WHERE decision = 'rejected'").fetchone()[0])
+        decided_items = int(conn.execute("SELECT COUNT(DISTINCT item_id) FROM reviews").fetchone()[0])
+        rej_by_reason = {code: 0 for code in REVIEW_REASONS}
+        sub_counts: dict[str, int] = {}
+        for r in conn.execute("SELECT reason_code, sub_reasons_json FROM reviews WHERE decision = 'rejected'"):
+            rej_by_reason[r["reason_code"]] = rej_by_reason.get(r["reason_code"], 0) + 1
+            for s in json.loads(r["sub_reasons_json"]):
+                sub_counts[s] = sub_counts.get(s, 0) + 1
+        discards = {code: 0 for code in DISCARD_REASONS}
+        for r in conn.execute(
+            "SELECT discard_reason, COUNT(*) AS n FROM items WHERE discard_reason IS NOT NULL GROUP BY discard_reason"
+        ):
+            discards[r["discard_reason"]] = int(r["n"])
+        accepted_first = int(
+            conn.execute("SELECT COUNT(*) FROM items WHERE status = 'accepted' AND rejection_count = 0").fetchone()[0]
+        )
+        accepted_rework = int(
+            conn.execute("SELECT COUNT(*) FROM items WHERE status = 'accepted' AND rejection_count > 0").fetchone()[0]
+        )
+        rework_items = int(conn.execute("SELECT COUNT(*) FROM items WHERE rejection_count > 0").fetchone()[0])
+        views_total = int(conn.execute("SELECT COUNT(*) FROM views").fetchone()[0])
+        previews_total = int(conn.execute("SELECT COUNT(*) FROM previews").fetchone()[0])
+    finally:
+        conn.close()
+    return {
+        "ok": True,
+        "items": {
+            "total": sum(by_status.values()),
+            "by_status": by_status,
+            "by_split": by_split,
+            "by_flags": by_flags,
+            "by_split_basis": by_basis,
+        },
+        "revisions": {"total": revisions_total, "first_pass": rev_first, "rework": rev_rework},
+        "reviews": {
+            "total": reviews_total,
+            "accepted": accepted_reviews,
+            "rejected": rejected_reviews,
+            "decided_items": decided_items,
+            "rejections_by_reason": rej_by_reason,
+            "image_unusable_sub_reasons": sub_counts,
+        },
+        "items_with_rejection": rework_items,
+        "accepted_first_pass": accepted_first,
+        "accepted_after_rework": accepted_rework,
+        "first_pass_accept_rate": (accepted_first / decided_items) if decided_items else None,
+        "post_rework_accept_rate": (accepted_rework / rework_items) if rework_items else None,
+        "discarded_by_reason": discards,
+        "cost": {"views_total": views_total, "previews_total": previews_total},
+        "notes": {
+            "first_pass_accept_rate": "accepted_first_pass / distinct items that received at least one human review",
+            "post_rework_accept_rate": "accepted_after_rework / items ever rejected by a human",
+        },
+    }
