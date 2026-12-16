@@ -9,7 +9,7 @@ from pathlib import Path
 from PIL import Image
 
 from atlabel import workflow
-from atlabel.project import load_project
+from atlabel.project import get_guideline, load_project
 
 from helpers import box_object, rows, view_all
 
@@ -72,6 +72,10 @@ def test_cli_init_config_status_and_export_roundtrip(tmp_path):
     cfg_set = json.loads(run_cli("config", "show", str(proj_dir)).stdout)["config"]
     assert cfg_set["rework_limit"] == 3 and cfg_set["scan"]["mode"] == "fine"
     assert cfg_set["split"]["group_ranges"] == [{"group": "RS", "start": 2215, "end": 2314}]
+    guide = get_guideline(load_project(proj_dir))
+    assert guide["version"] == cfg_set["guideline_version"]
+    assert "最多 3 轮自动返工" in guide["text"] and "最多 2 轮" not in guide["text"]
+    assert guide["text"] == (proj_dir / "guideline.md").read_text(encoding="utf-8")
     bad_cfg = run_cli("config", "set", str(proj_dir), "--val-ratio", "1.5", expect=2)
     assert "CONFIG_INVALID" in bad_cfg.stderr
 

@@ -292,6 +292,19 @@ def load_project(root: str | Path) -> Project:
 def save_config(project: Project) -> None:
     cfg = _validated(project.config.model_dump(mode="json"))
     _write_yaml(project.root / PROJECT_FILE, cfg.model_dump(mode="json"))
+    guideline = render_guideline(cfg)
+    (project.root / "guideline.md").write_text(guideline, encoding="utf-8", newline="\n")
+    object.__setattr__(project, "config", cfg)
+    conn = project.db()
+    try:
+        with transaction(conn):
+            conn.execute(
+                "INSERT INTO guidelines(version, text, created_at) VALUES(?, ?, ?) "
+                "ON CONFLICT(version) DO UPDATE SET text = excluded.text",
+                (cfg.guideline_version, guideline, utc_iso()),
+            )
+    finally:
+        conn.close()
 
 
 def get_guideline(project: Project) -> dict[str, str]:

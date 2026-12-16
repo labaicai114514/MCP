@@ -9,7 +9,7 @@ ERROR_CODES: dict[str, tuple[str, int]] = {
     "LEASE_EXPIRED": ("claim 租约已过期，条目已回到队列；请重新调用 claim_items", 409),
     "STALE_REVISION": ("expected_revision 与条目当前修订不一致；请先 get_item 再基于最新修订处理", 409),
     "COVERAGE_INCOMPLETE": ("当前 claim 尚未查看全图或全部必需分块；按 details.missing_tiles 补看", 409),
-    "INSUFFICIENT_ZOOM": ("小目标缺少合格放大视图：四角完整、>=15% 边距、对象在返回图中长边 >=160px；按 details 重新 view_image", 409),
+    "INSUFFICIENT_ZOOM": ("小目标缺少合格放大视图：四角完整、按项目配置留足边距、对象在返回图中的长边达到配置阈值；按 details 重新 view_image", 409),
     "PREVIEW_REQUIRED": ("当前对象集合缺少成功且最新的 preview_annotation；先重新预览", 409),
     "OBJECT_INVALID": ("对象字段/取值/坐标不合法；按 details 修正后重新调用", 422),
     "GEOMETRY_INVALID": ("角点几何不合法（顺序/凸性/退化/重复）；修正角点后重新预览并提交", 422),

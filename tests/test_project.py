@@ -1,8 +1,10 @@
 import sqlite3
 
 import pytest
+import yaml
 
 from atlabel.config import ProjectConfig
+from atlabel.contracts import GUIDELINE_VERSION
 from atlabel.errors import AppError
 from atlabel.guideline_template import render_guideline
 from atlabel.project import (
@@ -70,6 +72,70 @@ def test_save_config_round_trip_and_guideline_parameters(tmp_path):
     cfg = load_project(p.root).config
     assert cfg.split.val_ratio == 0.2 and cfg.small_object_px == 60
     assert "60" in render_guideline(cfg)
+
+
+def test_save_config_refreshes_guideline_and_store(tmp_path):
+    p = create_project(tmp_path / "proj", "demo")
+    p.config.rework_limit = 3
+    p.config.small_object_px = 40
+    p.config.small_object_min_view_px = 120
+    p.config.small_object_margin = 0.25
+    p.config.view_default_max_side = 1024
+    p.config.view_max_side = 1280
+    p.config.scan.standard_return_long_side = 1024
+    p.config.scan.highres_return_long_side = 1280
+    p.config.scan.ultra_return_long_side = 1280
+    p.config.scan.fine_return_long_side = 1280
+    save_config(p)
+
+    cfg = load_project(p.root).config
+    assert cfg.rework_limit == 3 and cfg.small_object_px == 40
+    assert cfg.small_object_min_view_px == 120 and cfg.small_object_margin == 0.25
+    assert cfg.view_default_max_side == 1024 and cfg.view_max_side == 1280
+
+    expected = render_guideline(cfg)
+    text = get_guideline(p)["text"]
+    assert text == expected
+    assert (p.root / "guideline.md").read_text(encoding="utf-8") == expected
+    for token in [">= 25%", ">= 120", "最多 3 轮自动返工", "默认 1024px，最大 1280px", "max_side=1280", "max_side 用 1280", "约 10 倍"]:
+        assert token in text
+    for stale in ["最多 2 轮", "max_side=1600", "默认 1280px，最大 1600px", "max_side 用 1600", "约 14 倍", ">= 15%"]:
+        assert stale not in text
+
+    conn = p.db()
+    try:
+        first = [tuple(row) for row in conn.execute("SELECT version, text, created_at FROM guidelines").fetchall()]
+    finally:
+        conn.close()
+    assert len(first) == 1
+
+    save_config(p)
+    conn = p.db()
+    try:
+        second = [tuple(row) for row in conn.execute("SELECT version, text, created_at FROM guidelines").fetchall()]
+    finally:
+        conn.close()
+    assert second == first
+    assert get_guideline(p)["text"] == expected
+
+    default_text = render_guideline(ProjectConfig(name="demo"))
+    for token in ["最多 2 轮自动返工", "默认 1280px，最大 1600px", "max_side=1600", "约 14 倍", ">= 15%", ">= 160"]:
+        assert token in default_text
+
+
+def test_guideline_version_is_pinned(tmp_path):
+    with pytest.raises(Exception):
+        ProjectConfig(name="x", guideline_version="2099-01-01.1")
+    p = create_project(tmp_path / "proj", "demo")
+    assert p.config.guideline_version == GUIDELINE_VERSION
+    yaml_path = p.root / "project.yaml"
+    data = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+    assert data["guideline_version"] == GUIDELINE_VERSION
+    data["guideline_version"] = "2099-01-01.1"
+    yaml_path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8", newline="\n")
+    with pytest.raises(AppError) as e:
+        load_project(p.root)
+    assert e.value.code == "CONFIG_INVALID"
 
 
 def test_schema_constraints_immutable_revisions_and_transaction(tmp_path):

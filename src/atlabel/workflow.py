@@ -790,6 +790,7 @@ def submit_annotation(
             zoom = _zoom_report(resolved, width, height, views, cfg)
             failures = [z for z in zoom if z["required"] and not z["ok"]]
             if failures:
+                margin_pct = int(round(cfg.small_object_margin * 100))
                 raise AppError(
                     "INSUFFICIENT_ZOOM",
                     "small object(s) require a qualifying zoomed view of this claim before submitting",
@@ -799,7 +800,10 @@ def submit_annotation(
                         "min_view_px": cfg.small_object_min_view_px,
                         "margin": cfg.small_object_margin,
                     },
-                    fix="对 details.objects 中每个对象，用 view_image 请求 min_region（或更大并仍满足边距的区域）与 max_side=1600，然后用新 view_id 提交角点",
+                    fix=(
+                        f"对 details.objects 中每个对象，用 view_image 请求 min_region（或更大并仍满足四边 >= {margin_pct}% 对象长边边距的区域）"
+                        f"与 max_side={cfg.view_max_side}（对象在返回图中长边需 >= {cfg.small_object_min_view_px:g}px），然后用新 view_id 提交角点"
+                    ),
                 )
             digest = objects_digest(resolved)
             preview_ok, preview_info = _preview_gate(conn, claim_id, digest)

@@ -89,6 +89,8 @@ class ProjectConfig(BaseModel):
     def _consistent(self) -> "ProjectConfig":
         if self.contract_version != CONTRACT_VERSION:
             raise ValueError(f"contract_version must stay pinned to {CONTRACT_VERSION}")
+        if self.guideline_version != GUIDELINE_VERSION:
+            raise ValueError(f"guideline_version must stay pinned to {GUIDELINE_VERSION}")
         if not (self.view_min_side <= self.view_default_max_side <= self.view_max_side):
             raise ValueError("require view_min_side <= view_default_max_side <= view_max_side")
         if self.small_object_min_view_px > self.view_max_side:

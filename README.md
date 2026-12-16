@@ -7,6 +7,7 @@ atlabel 把原始图片制作为可训练的装甲板标注数据集：单进程
 - 格式的唯一依据：https://github.com/zz17360039377-sys/armor-ulm 提交 9559111f36d01702ded3ec411cad31536109b5b3（data.yaml 与 18 列标签约定）。工作区旧标签全部忽略，两个 ZIP 只当作图片来源。
 - 服务端不运行任何模型（不加载检测模型、不调用 LLM），不训练；不改原图（仅 EXIF 转正与必要的格式转换，正向 RGB JPEG 原样保存字节）；不读旧标签。
 - 服务端拒绝越界标注：未看完必看分块、小目标未放大、未预览或预览后改动对象、几何非法、对非 IMAGE_UNUSABLE 驳回的条目丢弃等都会被拒绝。
+- 角点夹紧规则：出画或不可定位的角点由 agent 夹紧到 [0,1] 图像边界并记 v=0 后再提交；服务端不会自动夹紧，越界坐标会被拒绝（OBJECT_INVALID 等字段/几何校验错误，仅容忍约 1e-6 的数值误差）。
 - agent 侧只有 8 个标注工具，没有导出、删除、接受、审核工具；导出与人工审核只能由人通过网页或 CLI 操作。
 - 18 列标签（空格分隔，无表头）：颜色id 车辆id cx cy w h lt_x lt_y v lb_x lb_y v rb_x rb_y v rt_x rt_y v。颜色 id：0 红 / 1 蓝 / 2 灰；车辆 id：0 哨兵 / 1 一号 / 2 二号 / 3 三号 / 4 四号 / 5 前哨站 / 6 基地；角点顺序 lt→lb→rb→rt；v∈{0,1,2}；浮点 6 位小数；框由服务端取四角 AABB。
 
@@ -82,12 +83,14 @@ atlabel 把原始图片制作为可训练的装甲板标注数据集：单进程
 | status <project_dir> | 队列各状态计数、活跃/过期租约、冻结参数 |
 | stats <project_dir> | 审核、返工、分布统计 |
 | config show <project_dir> | 查看配置 |
-| config set <project_dir> [--scan-mode auto\|fine] [--val-ratio R] [--rework-limit N] [--lease-seconds S] [--group-range NAME:START-END ...] | 修改配置并写回 project.yaml；--group-range 可重复，会整体替换 split.group_ranges |
+| config set <project_dir> [--scan-mode auto\|fine] [--val-ratio R] [--rework-limit N] [--lease-seconds S] [--group-range NAME:START-END ...] | 修改配置并写回 project.yaml，同时按新配置重新渲染 guideline.md 并更新数据库中的规范文本；--group-range 可重复，会整体替换 split.group_ranges |
 | split suggest <inputs...> | 只输出压缩包 readme 中的候选编号分段，不自动生效 |
 | export <project_dir> [--include-empty] [--export-id ID] | 导出人工已接受且非空（除非 --include-empty）的条目；导出前自动独立校验 |
 | validate-export <export_dir> [--allow-empty] | 独立重读校验导出目录（不复用契约的格式化/解析/几何函数）；不通过退出码为 1 |
 
 默认参数（可在 project.yaml 调整）：view_default_max_side=1280、view_max_side=1600、view_min_side=256、lease_seconds=1800、max_tiles=48、val_ratio=0.1、rework_limit=2、small_object_px=48、small_object_min_view_px=160、small_object_margin=0.15。
+
+`config set` / `save_config` 会按当前生效配置重新渲染 `guideline.md` 并同步更新数据库中存储的规范文本，因此标注规范（视图上限、放大阈值、返工轮数等）始终与配置一致。`contract_version` 与 `guideline_version` 固化到代码常量，不能通过配置修改；手工改 `project.yaml` 中的版本会被 `CONFIG_INVALID` 拒绝。
 
 ## MCP 接入
 
@@ -132,6 +135,7 @@ agent 的完整操作规范、二次审查流程与错误恢复见 harness/playb
 - 中栏：原图 + 只读 SVG 叠加（bbox、四角点、LT/LB/RB/RT 标记、颜色·车型文字）；可切到原图对照；适配 / 1:1 缩放；点击图片切换缩放。叠加层不拦截点击，没有拖拽控制点或编辑控件。
 - 右栏：修订号、状态、来源、对象列表、告警、agent 备注、上次人工驳回、修订历史与审核历史。
 - 只有“待复核”条目显示“可用 / 不可用”操作；其他状态隐藏操作并显示只读说明。
+- 鼠标驳回分三步：点“不可用”→ 在原因面板选一项原因（IMAGE_UNUSABLE 可再选细化项）并可填写备注 → 点“提交不可用”确认；选择原因不会自动提交，避免误触驳回。
 - 键盘：A 接受；R 打开不可用原因面板；输入框内不触发快捷键；面板打开时 1–7 选择原因；Esc 关闭；备注可选（最多 1000 字）。
 - 7 类驳回原因：MISSED_OBJECT（漏标）、EXTRA_OBJECT（多标/误标）、BOX_CORNER_ERROR（角点/框不准）、COLOR_ERROR（颜色错误）、VEHICLE_ERROR（车型错误）、IMAGE_UNUSABLE（图片不可用）、OTHER（其他）；只有 IMAGE_UNUSABLE 可再选细化项 BLURRY / DUPLICATE / NO_ARMOR / NOT_TARGET。
 - “可用”表示图片与当前叠加标注都合格；被驳回进入 rework（驳回次数超过 rework_limit 后进入 parked）；零目标图默认不导出。

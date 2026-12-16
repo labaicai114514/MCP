@@ -5,6 +5,7 @@ from PIL import Image
 
 from atlabel import workflow
 from atlabel.errors import AppError
+from atlabel.project import save_config
 
 from helpers import box_object, claim_first, force_reject, ingest_named, rows, view_all
 
@@ -118,6 +119,8 @@ def test_small_object_zoom_gate_and_warnings(project, tmp_path):
     with pytest.raises(AppError) as zoom_err:
         workflow.submit_annotation(project, item_id, claim_id, 0, "z-1", [obj])
     assert zoom_err.value.code == "INSUFFICIENT_ZOOM"
+    assert "15%" in zoom_err.value.fix and "160px" in zoom_err.value.fix and "max_side=1600" in zoom_err.value.fix
+    assert "15%" not in zoom_err.value.message and "160" not in zoom_err.value.message
     zobj = zoom_err.value.details["objects"][0]
     assert zobj["object_index"] == 0 and zobj["required"] is True
     assert zobj["min_region"] == pytest.approx(min_region, abs=1e-6)
@@ -148,6 +151,40 @@ def test_small_object_zoom_gate_and_warnings(project, tmp_path):
     assert submitted["bbox"][2] == pytest.approx(624 / 1280, abs=2e-6)
     assert submitted["bbox"][1] == pytest.approx(400 / 1024, abs=2e-6)
     assert submitted["bbox"][3] == pytest.approx(420 / 1024, abs=2e-6)
+
+
+def test_insufficient_zoom_error_reflects_configured_thresholds(project, tmp_path):
+    project.config.small_object_px = 40
+    project.config.small_object_min_view_px = 120
+    project.config.small_object_margin = 0.25
+    project.config.view_default_max_side = 1024
+    project.config.view_max_side = 1280
+    project.config.scan.standard_return_long_side = 1024
+    project.config.scan.highres_return_long_side = 1280
+    project.config.scan.ultra_return_long_side = 1280
+    project.config.scan.fine_return_long_side = 1280
+    save_config(project)
+    item_id, claim_id = claim_first(project, tmp_path)
+    obj = small_object()  # 24px < configured 40px
+    view_all(project, item_id, claim_id)
+
+    payload, _ = workflow.preview_annotation(project, item_id, claim_id, [obj])
+    bad = payload["evidence"]["insufficient_zoom"]
+    assert len(bad) == 1 and bad[0]["required"] is True
+    assert bad[0]["min_view_px"] == 120
+    assert bad[0]["object_long_px"] == pytest.approx(24.0, abs=0.05)
+    assert payload["evidence"]["small_objects_ok"] is False and payload["can_submit"] is False
+
+    with pytest.raises(AppError) as zoom_err:
+        workflow.submit_annotation(project, item_id, claim_id, 0, "zc-1", [obj])
+    err = zoom_err.value
+    assert err.code == "INSUFFICIENT_ZOOM"
+    assert err.details["small_object_px"] == 40
+    assert err.details["min_view_px"] == 120 and err.details["margin"] == 0.25
+    for token in ["25%", "120px", "max_side=1280"]:
+        assert token in err.fix
+    for stale in ["15%", "1600", "160px"]:
+        assert stale not in err.fix and stale not in err.message
 
 
 def test_preview_required_and_preview_invalidation(project, tmp_path):
