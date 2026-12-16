@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>atlabel 只读复核</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">atlabel 只读复核</div>
+  <div id="project-name" class="project-name"></div>
+  <label class="reviewer">审核者 <input id="reviewer" type="text" maxlength="80" autocomplete="off" placeholder="本地审核者"></label>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</header>
+<main class="layout">
+  <aside class="col-left" aria-label="队列与筛选">
+    <nav id="status-tabs" class="status-tabs" aria-label="状态队列">
+      <button type="button" class="status-tab is-active" data-status="pending_review">待复核 <span class="count" data-count-for="pending_review">0</span></button>
+      <button type="button" class="status-tab" data-status="rework">二次审查 <span class="count" data-count-for="rework">0</span></button>
+      <button type="button" class="status-tab" data-status="accepted">已通过 <span class="count" data-count-for="accepted">0</span></button>
+      <button type="button" class="status-tab" data-status="discarded">已丢弃 <span class="count" data-count-for="discarded">0</span></button>
+      <button type="button" class="status-tab" data-status="parked">已停放 <span class="count" data-count-for="parked">0</span></button>
+      <button type="button" class="status-tab" data-status="queued">待认领 <span class="count" data-count-for="queued">0</span></button>
+      <button type="button" class="status-tab" data-status="in_progress">标注中 <span class="count" data-count-for="in_progress">0</span></button>
+      <button type="button" class="status-tab" data-status="in_progress_rework">返工中 <span class="count" data-count-for="in_progress_rework">0</span></button>
+    </nav>
+    <section class="filters" aria-label="筛选">
+      <label>轮次
+        <select id="filter-round">
+          <option value="">全部</option>
+          <option value="first">首次</option>
+          <option value="rework">二次审查</option>
+        </select>
+      </label>
+      <label>来源关键词
+        <input id="filter-source" type="search" placeholder="压缩包 / 文件名" autocomplete="off">
+      </label>
+      <label>分辨率标记
+        <select id="filter-flag">
+          <option value="">全部</option>
+          <option value="LOW_RES">LOW_RES</option>
+          <option value="HIGH_RES">HIGH_RES</option>
+          <option value="EXTREME_ASPECT">EXTREME_ASPECT</option>
+        </select>
+      </label>
+      <label class="check"><input id="filter-warnings" type="checkbox"> 有告警</label>
+      <label class="check"><input id="filter-empty" type="checkbox"> 空目标</label>
+      <div id="queue-total" class="queue-total"></div>
+    </section>
+    <div id="item-list" class="item-list" role="list"></div>
+    <div id="empty-state" class="empty-state" hidden>当前筛选下没有条目。</div>
+  </aside>
+
+  <section class="col-center" aria-label="图片与叠加">
+    <div class="toolbar">
+      <button type="button" id="toggle-overlay" class="tool is-active" aria-pressed="true">叠加</button>
+      <button type="button" id="toggle-original" class="tool" aria-pressed="false">原图</button>
+      <span class="toolbar-sep"></span>
+      <button type="button" id="zoom-fit" class="tool is-active" aria-pressed="true">适配</button>
+      <button type="button" id="zoom-actual" class="tool" aria-pressed="false">1:1</button>
+      <span id="zoom-readout" class="readout"></span>
+      <span id="dims" class="readout"></span>
+    </div>
+    <div id="stage-empty" class="stage-empty">左侧队列为空，或还没有选择条目。</div>
+    <div id="stage" class="stage" data-zoom="fit" hidden>
+      <div id="canvas-wrap" class="canvas-wrap">
+        <img id="picture" class="picture" alt="规范图片" draggable="false">
+        <svg id="overlay" class="overlay" xmlns="http://www.w3.org/2000/svg" aria-label="只读标注叠加"></svg>
+      </div>
+    </div>
+  </section>
+
+  <aside class="col-right" aria-label="修订与审核">
+    <div id="panel-empty" class="panel-empty">从左侧选择一条待复核或历史记录。</div>
+    <div id="detail" class="detail" data-item-id="" hidden>
+      <div class="detail-head">
+        <span id="revision-title" class="revision-title"></span>
+        <span id="revision-badge" class="badge badge-rework" hidden>二次审查</span>
+        <span id="status-badge" class="badge status-badge"></span>
+      </div>
+      <div id="item-original-name" class="original-name"></div>
+      <dl id="item-meta" class="meta"></dl>
+      <section class="block">
+        <h2>对象</h2>
+        <ol id="object-list" class="object-list"></ol>
+      </section>
+      <section class="block" id="warnings-block" hidden>
+        <h2>告警</h2>
+        <ul id="warnings" class="warnings"></ul>
+      </section>
+      <section class="block" id="notes-block" hidden>
+        <h2>agent 备注</h2>
+        <p id="agent-notes" class="notes"></p>
+      </section>
+      <section class="block last-rejection" id="last-rejection" hidden>
+        <h2>上次人工驳回</h2>
+        <div id="last-rejection-reason" class="rejection-reason"></div>
+        <p id="last-rejection-note" class="rejection-note"></p>
+        <div id="last-rejection-meta" class="rejection-meta"></div>
+      </section>
+      <section class="block actions" id="actions">
+        <button type="button" id="btn-accept" class="btn btn-accept">可用 (A)</button>
+        <button type="button" id="btn-reject" class="btn btn-reject">不可用 (R)</button>
+      </section>
+      <div id="readonly-note" class="readonly-note" hidden></div>
+      <section class="block reject-panel" id="reject-panel" hidden>
+        <h2>驳回原因</h2>
+        <div id="reason-list" class="reason-list"></div>
+        <div id="sub-reasons" class="sub-reasons" hidden></div>
+        <textarea id="reject-note" rows="2" maxlength="1000" placeholder="备注（一句话说明，可选）"></textarea>
+        <div class="reject-actions">
+          <button type="button" id="btn-reject-submit" class="btn btn-reject" disabled>提交不可用</button>
+          <button type="button" id="btn-reject-cancel" class="btn btn-plain">取消</button>
+        </div>
+      </section>
+      <section class="block">
+        <h2>修订历史</h2>
+        <ul id="revision-history" class="history"></ul>
+      </section>
+      <section class="block">
+        <h2>审核历史</h2>
+        <ul id="review-history" class="history"></ul>
+      </section>
+    </div>
+  </aside>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>
