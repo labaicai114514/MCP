@@ -14,11 +14,11 @@ from atlabel.project import load_project
 from helpers import box_object, rows, view_all
 
 
-def run_cli(*args, expect=0):
+def run_cli(*args, expect=0, cwd=None):
     env = {**os.environ, "PYTHONUTF8": "1"}
     proc = subprocess.run(
         [sys.executable, "-m", "atlabel.cli", *args],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, cwd=cwd,
     )
     if expect is not None:
         assert proc.returncode == expect, f"exit={proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}"
@@ -118,3 +118,26 @@ def test_cli_init_config_status_and_export_roundtrip(tmp_path):
 
     rows_export = rows(proj, "SELECT export_id, total FROM exports")
     assert rows_export == [{"export_id": "cli_exp", "total": 4}]
+
+
+def test_cli_init_validation_failures_leave_no_project(tmp_path):
+    src = tmp_path / "images_src"
+    src.mkdir()
+    Image.new("RGB", (640, 480), (1, 2, 3)).save(src / "one.jpg", format="JPEG", quality=90)
+
+    bad_cfg = run_cli("init", str(tmp_path / "bad_proj"), str(src), "--val-ratio", "1.5", expect=2)
+    assert "CONFIG_INVALID" in bad_cfg.stderr
+    assert not (tmp_path / "bad_proj").exists()
+
+    bad_range = run_cli("init", str(tmp_path / "bad_range"), str(src), "--group-range", "RS:abc-def", expect=2)
+    assert "INVALID_ARGUMENT" in bad_range.stderr
+    assert not (tmp_path / "bad_range").exists()
+
+    dot_dir = tmp_path / "dot_proj"
+    dot_dir.mkdir()
+    init = run_cli("init", ".", str(src), cwd=str(dot_dir))
+    report = json.loads(init.stdout)
+    assert report["ok"] is True and report["ingest"]["new_items"] == 1
+    assert (dot_dir / "project.yaml").is_file()
+    cfg = json.loads(run_cli("config", "show", ".", cwd=str(dot_dir)).stdout)["config"]
+    assert cfg["name"] == "dot_proj"

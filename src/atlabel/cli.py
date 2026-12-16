@@ -6,8 +6,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from . import workflow
-from .config import GroupRange
+from .config import GroupRange, ProjectConfig
 from .errors import AppError
 from .export import export_dataset, validate_export
 from .ingest import collect_readme_hints, ingest
@@ -50,32 +52,47 @@ def _add_config_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--group-range", action="append", default=None, metavar="NAME:START-END", help="replace split.group_ranges; repeatable")
 
 
-def _apply_config_flags(project: Project, args: argparse.Namespace) -> bool:
+def _apply_to_config(cfg: ProjectConfig, args: argparse.Namespace) -> bool:
     changed = False
     if getattr(args, "scan_mode", None) is not None:
-        project.config.scan.mode = args.scan_mode
+        cfg.scan.mode = args.scan_mode
         changed = True
     if getattr(args, "val_ratio", None) is not None:
-        project.config.split.val_ratio = args.val_ratio
+        cfg.split.val_ratio = args.val_ratio
         changed = True
     if getattr(args, "rework_limit", None) is not None:
-        project.config.rework_limit = args.rework_limit
+        cfg.rework_limit = args.rework_limit
         changed = True
     if getattr(args, "lease_seconds", None) is not None:
-        project.config.lease_seconds = args.lease_seconds
+        cfg.lease_seconds = args.lease_seconds
         changed = True
     ranges = getattr(args, "group_range", None)
     if ranges is not None:
-        project.config.split.group_ranges = _parse_group_ranges(ranges)
+        cfg.split.group_ranges = _parse_group_ranges(ranges)
         changed = True
+    return changed
+
+
+def _validated_config(cfg: ProjectConfig) -> ProjectConfig:
+    try:
+        return ProjectConfig.model_validate(cfg.model_dump(mode="json"))
+    except ValidationError as exc:
+        raise AppError("CONFIG_INVALID", "project configuration is invalid", {"errors": exc.errors(include_url=False)}) from exc
+
+
+def _apply_config_flags(project: Project, args: argparse.Namespace) -> bool:
+    changed = _apply_to_config(project.config, args)
     if changed:
         save_config(project)
     return changed
 
 
 def cmd_init(args: argparse.Namespace) -> int:
-    project = create_project(Path(args.project_dir), args.name or Path(args.project_dir).name)
-    _apply_config_flags(project, args)
+    root = Path(args.project_dir)
+    name = args.name or root.resolve().name or "project"
+    cfg = ProjectConfig(name=name)
+    _apply_to_config(cfg, args)
+    project = create_project(root, name, config=_validated_config(cfg))
     report = ingest(project, args.inputs)
     _print({"ok": True, "project": str(project.root), "ingest": report})
     return 0
