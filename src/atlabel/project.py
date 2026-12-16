@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -305,3 +306,17 @@ def get_guideline(project: Project) -> dict[str, str]:
     if row is None:
         raise AppError("INTERNAL", "guideline version is missing from the project database")
     return {"version": row["version"], "text": row["text"]}
+
+
+def record_event(
+    conn: sqlite3.Connection,
+    event_type: str,
+    item_id: str | None = None,
+    claim_id: str | None = None,
+    payload: dict[str, Any] | None = None,
+    ts: float | None = None,
+) -> None:
+    conn.execute(
+        "INSERT INTO events(item_id, claim_id, event_type, payload_json, created_at) VALUES(?, ?, ?, ?, ?)",
+        (item_id, claim_id, event_type, json.dumps(payload or {}, ensure_ascii=False, default=str), utc_iso(ts)),
+    )
