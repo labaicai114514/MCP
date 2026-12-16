@@ -199,6 +199,7 @@ body {
 .stage[data-zoom="actual"] .picture { max-width: none; max-height: none; cursor: zoom-out; }
 .stage[data-zoom="actual"] .canvas-wrap { max-width: none; }
 .overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+.overlay .obj-box, .overlay .corner { vector-effect: non-scaling-stroke; }
 .obj-label { dominant-baseline: auto; }
 .corner-tag { font-family: "Consolas", "Menlo", monospace; }
 

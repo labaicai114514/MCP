@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any
 
 # code -> (默认说明/修复建议, HTTP 状态码)
@@ -29,6 +30,23 @@ ERROR_CODES: dict[str, tuple[str, int]] = {
 }
 
 
+def _sanitize_detail(value: Any) -> Any:
+    """把 details 转成严格 JSON 可序列化的值：非有限浮点转字符串，未知对象转字符串。"""
+    if isinstance(value, float):
+        if math.isfinite(value):
+            return value
+        if math.isnan(value):
+            return "NaN"
+        return "Infinity" if value > 0 else "-Infinity"
+    if isinstance(value, dict):
+        return {str(k): _sanitize_detail(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_sanitize_detail(v) for v in value]
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    return str(value)
+
+
 class AppError(Exception):
     def __init__(self, code: str, message: str | None = None, details: dict[str, Any] | None = None, fix: str | None = None):
         default_msg, self.status_code = ERROR_CODES.get(code, ("unknown error", 500))
@@ -45,7 +63,7 @@ class AppError(Exception):
                 "code": self.code,
                 "message": self.message,
                 "fix": self.fix,
-                "details": self.details,
+                "details": _sanitize_detail(self.details),
             },
         }
 

@@ -120,10 +120,14 @@ def test_export_manifest_validation_and_empty_exclusion(project, tmp_path):
     with pytest.raises(AppError) as exists:
         export_dataset(project, export_id="exp_v1")
     assert exists.value.code == "EXPORT_INVALID"
-    for bad_id in ("../evil", "a/b", "", "x" * 80):
+    for bad_id in ("../evil", "a/b", "", "x" * 80, "abc\n", "abc.", "CON", "nul.txt", "com1.log", "LPT9", "aux", "prn"):
         with pytest.raises(AppError) as bad:
             export_dataset(project, export_id=bad_id)
         assert bad.value.code == "EXPORT_INVALID"
+
+    # 非尾部点的普通 id 仍然可用
+    res_dotted = export_dataset(project, export_id="exp.v3-ok")
+    assert res_dotted["ok"] is True and res_dotted["validation"]["ok"] is True
 
     res2 = export_dataset(project, include_empty=True, export_id="exp_v2")
     assert res2["validation"]["ok"] is True
@@ -251,3 +255,9 @@ def test_validate_export_detects_tampering(project, tmp_path):
     r6 = validate_export(d6)
     assert r6["ok"] is False
     assert any("lt->lb->rb->rt" in e for e in r6["errors"])
+
+    d7 = tampered("missing_manifest")
+    (d7 / "manifest.json").unlink()
+    r7 = validate_export(d7)
+    assert r7["ok"] is False
+    assert any("manifest.json" in e for e in r7["errors"])

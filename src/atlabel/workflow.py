@@ -8,6 +8,7 @@ import time
 from typing import Any, Mapping, Sequence
 from uuid import uuid4
 
+from .config import ProjectConfig
 from .contracts import (
     COLOR_NAMES,
     COLOR_NAMES_ZH,

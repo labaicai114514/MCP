@@ -58,7 +58,7 @@ atlabel 把原始图片制作为可训练的装甲板标注数据集：单进程
       store/
         app.db                   SQLite（WAL）单写者状态：items、item_sources、revisions、claims、views、previews、reviews、submissions、events、exports
         images/<item_id>.jpg     规范图（正向 RGB JPEG 原样字节，或 EXIF 转正/格式转换后的 JPEG；写入后不改）
-        cache/                   渲染缓存
+        cache/                   预留缓存目录（当前未启用预览缓存，可删）
       exports/<export_id>/       不可变导出，已存在的 export_id 不会被覆盖
 
 导出目录（armor-ulm 约定）：

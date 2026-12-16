@@ -27,13 +27,36 @@ from .errors import AppError
 from .project import Project, record_event, transaction, utc_iso
 from .workflow import statistics
 
-EXPORT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+EXPORT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+_WINDOWS_RESERVED_NAMES = frozenset(
+    ["CON", "PRN", "AUX", "NUL"] + [f"COM{i}" for i in range(1, 10)] + [f"LPT{i}" for i in range(1, 10)]
+)
 UPSTREAM_REPO = "https://github.com/zz17360039377-sys/armor-ulm"
 UPSTREAM_COMMIT = "9559111f36d01702ded3ec411cad31536109b5b3"
 
 # 独立校验器常量：不引用 contracts.format_label_line/parse_label_line/resolve_objects
 _V_COLORS = {0: "red", 1: "blue", 2: "gray"}
 _V_VEHICLES = {0: "sentry", 1: "no1", 2: "no2", 3: "no3", 4: "no4", 5: "outpost", 6: "base"}
+
+
+def validate_export_id(export_id: Any) -> None:
+    """校验 export_id：字符集/长度、禁止尾部点、禁止 Windows 保留设备名（含带扩展名的形式）。"""
+    if not isinstance(export_id, str) or not EXPORT_ID_RE.match(export_id):
+        raise AppError(
+            "EXPORT_INVALID", "export_id must match [A-Za-z0-9][A-Za-z0-9_.-]{0,63}", {"export_id": export_id},
+            fix="use letters, digits, underscore, dash or dot only",
+        )
+    if export_id.endswith("."):
+        raise AppError(
+            "EXPORT_INVALID", "export_id must not end with a dot (Windows strips trailing dots)",
+            {"export_id": export_id}, fix="remove trailing dots from export_id",
+        )
+    stem = export_id.split(".", 1)[0].upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        raise AppError(
+            "EXPORT_INVALID", f"export_id uses reserved Windows device name {stem!r}",
+            {"export_id": export_id}, fix="choose an export_id that is not a Windows reserved device name",
+        )
 
 
 def _expected_data_yaml() -> dict[str, Any]:
@@ -225,7 +248,9 @@ def validate_export(export_dir: str | Path, allow_empty: bool = True) -> dict[st
                 stats["class_counts"][class_name] = stats["class_counts"].get(class_name, 0) + 1
 
     manifest_path = root / "manifest.json"
-    if manifest_path.is_file():
+    if not manifest_path.is_file():
+        err("manifest.json is missing")
+    else:
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             listed = {f["path"]: f for f in manifest.get("files", [])}
@@ -274,11 +299,7 @@ def export_dataset(project: Project, include_empty: bool = False, export_id: str
     now_dt = datetime.now(timezone.utc)
     if export_id is None:
         export_id = f"exp_{now_dt.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-    if not isinstance(export_id, str) or not EXPORT_ID_RE.match(export_id):
-        raise AppError(
-            "EXPORT_INVALID", "export_id must match [A-Za-z0-9][A-Za-z0-9_.-]{0,63}", {"export_id": export_id},
-            fix="use letters, digits, underscore, dash or dot only",
-        )
+    validate_export_id(export_id)
     final_dir = project.exports_dir / export_id
     if final_dir.exists():
         raise AppError(

@@ -1,10 +1,12 @@
 import base64
 import io
+import json
 
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from atlabel import workflow
 from atlabel.api import create_app
 
 from helpers import box_object, ingest_named
@@ -149,3 +151,60 @@ def test_api_claim_view_preview_submit_review_flow(client, project, tmp_path):
     assert again.status_code == 409 and again.json()["error"]["code"] == "REVIEW_CONFLICT"
     accepted_list = client.get("/api/items", params={"status": "accepted"}).json()
     assert accepted_list["total"] == 1
+
+
+def strict_json(text):
+    def reject(token):
+        raise AssertionError("non-finite JSON token in response body: " + token)
+
+    return json.loads(text, parse_constant=reject)
+
+
+def test_non_finite_json_bodies_return_structured_errors(project, tmp_path):
+    ids = ingest_named(project, tmp_path, {"nan_probe.jpg": (640, 480, (20, 30, 40))})
+    item_id = ids["nan_probe.jpg"]
+    claim = workflow.claim_items(project, kind="first", limit=1)["claims"][0]
+    claim_id = claim["claim_id"]
+    headers = {"Content-Type": "application/json"}
+    app = create_app(project, mount_mcp=False)
+    with TestClient(app, raise_server_exceptions=False) as tolerant:
+        for token in ("NaN", "Infinity", "-Infinity"):
+            payload = '{"claim_id": "' + claim_id + '", "region": [' + token + ', 0.0, 1.0, 1.0]}'
+            res = tolerant.post(f"/api/items/{item_id}/views", content=payload, headers=headers)
+            assert res.status_code == 422, (token, res.status_code, res.text)
+            body = strict_json(res.text)
+            assert body["ok"] is False and body["error"]["code"] == "VIEW_INVALID"
+            assert body["error"]["details"]["region"][0] == token
+
+        obj = box_object(0.2, 0.2, 0.6, 0.6)
+        obj["corners"][0]["x"] = float("nan")
+        payload = json.dumps({"claim_id": claim_id, "objects": [obj]})
+        res = tolerant.post(f"/api/items/{item_id}/preview", content=payload, headers=headers)
+        assert res.status_code == 422, (res.status_code, res.text)
+        body = strict_json(res.text)
+        assert body["ok"] is False and body["error"]["code"] == "OBJECT_INVALID"
+        assert any(e.get("input") == "NaN" for e in body["error"]["details"]["errors"])
+
+        res = tolerant.post(
+            f"/api/items/{item_id}/views",
+            content='{"claim_id": "' + claim_id + '", "max_side": NaN}',
+            headers=headers,
+        )
+        assert res.status_code == 422, (res.status_code, res.text)
+        body = strict_json(res.text)
+        assert body["ok"] is False and body["error"]["code"] == "INVALID_ARGUMENT"
+
+
+def test_unexpected_exception_returns_structured_internal_error(project, monkeypatch):
+    def boom(_project):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(workflow, "project_status", boom)
+    app = create_app(project, mount_mcp=False)
+    with TestClient(app, raise_server_exceptions=False) as tolerant:
+        res = tolerant.get("/api/status")
+    assert res.status_code == 500
+    body = strict_json(res.text)
+    assert body["ok"] is False
+    assert body["error"]["code"] == "INTERNAL"
+    assert set(body["error"]) == {"code", "message", "fix", "details"}

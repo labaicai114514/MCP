@@ -12,7 +12,7 @@ from . import workflow
 from .config import GroupRange, ProjectConfig
 from .errors import AppError
 from .export import export_dataset, validate_export
-from .ingest import collect_readme_hints, ingest
+from .ingest import collect_readme_hints, ingest, validate_inputs
 from .project import Project, create_project, load_project, save_config
 
 
@@ -92,7 +92,9 @@ def cmd_init(args: argparse.Namespace) -> int:
     name = args.name or root.resolve().name or "project"
     cfg = ProjectConfig(name=name)
     _apply_to_config(cfg, args)
-    project = create_project(root, name, config=_validated_config(cfg))
+    validated = _validated_config(cfg)
+    validate_inputs(args.inputs)
+    project = create_project(root, name, config=validated)
     report = ingest(project, args.inputs)
     _print({"ok": True, "project": str(project.root), "ingest": report})
     return 0
@@ -224,7 +226,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_val = sub.add_parser("validate-export", help="independently re-read and validate an exported dataset")
     p_val.add_argument("export_dir")
-    p_val.add_argument("--allow-empty", action="store_true", default=True)
+    p_val.add_argument("--allow-empty", action="store_true", default=False)
     p_val.set_defaults(func=cmd_validate_export)
 
     return parser

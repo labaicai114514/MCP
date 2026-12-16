@@ -141,3 +141,34 @@ def test_cli_init_validation_failures_leave_no_project(tmp_path):
     assert (dot_dir / "project.yaml").is_file()
     cfg = json.loads(run_cli("config", "show", ".", cwd=str(dot_dir)).stdout)["config"]
     assert cfg["name"] == "dot_proj"
+
+
+def test_cli_init_invalid_input_leaves_no_project(tmp_path):
+    src = tmp_path / "images_src"
+    src.mkdir()
+    Image.new("RGB", (640, 480), (1, 2, 3)).save(src / "one.jpg", format="JPEG", quality=90)
+
+    missing_proj = tmp_path / "missing_input_proj"
+    missing = run_cli("init", str(missing_proj), str(tmp_path / "does_not_exist"), expect=1)
+    assert "INPUT_INVALID" in missing.stderr
+    assert not missing_proj.exists()
+
+    bad_file = tmp_path / "notes.txt"
+    bad_file.write_text("not an ingest input", encoding="utf-8")
+    file_proj = tmp_path / "bad_file_proj"
+    bad = run_cli("init", str(file_proj), str(bad_file), expect=1)
+    assert "INPUT_INVALID" in bad.stderr
+    assert not file_proj.exists()
+
+    # 修正输入后同一目录可直接重试成功
+    retry = run_cli("init", str(missing_proj), str(src))
+    assert json.loads(retry.stdout)["ingest"]["new_items"] == 1
+    assert (missing_proj / "project.yaml").is_file()
+
+
+def test_validate_export_allow_empty_flag_defaults_to_false():
+    from atlabel.cli import build_parser
+
+    parser = build_parser()
+    assert parser.parse_args(["validate-export", "some_dir"]).allow_empty is False
+    assert parser.parse_args(["validate-export", "some_dir", "--allow-empty"]).allow_empty is True

@@ -216,7 +216,8 @@ def _atomic_write(path: Path, data: bytes) -> None:
     tmp.replace(path)
 
 
-def ingest(project: Project, inputs: Sequence[str | Path]) -> dict[str, Any]:
+def validate_inputs(inputs: Sequence[str | Path]) -> list[Path]:
+    """校验摄入输入：必须存在且为目录或 .zip；cmd_init 在创建项目前复用同一校验。"""
     input_paths = [Path(p) for p in inputs]
     if not input_paths:
         raise AppError("INPUT_INVALID", "no ingest inputs given")
@@ -225,6 +226,11 @@ def ingest(project: Project, inputs: Sequence[str | Path]) -> dict[str, Any]:
             raise AppError("INPUT_INVALID", f"input not found: {p}")
         if not (p.is_dir() or (p.is_file() and p.suffix.lower() == ".zip")):
             raise AppError("INPUT_INVALID", f"input must be a directory or .zip: {p}")
+    return input_paths
+
+
+def ingest(project: Project, inputs: Sequence[str | Path]) -> dict[str, Any]:
+    input_paths = validate_inputs(inputs)
 
     cfg = project.config
     hints = collect_readme_hints(input_paths)

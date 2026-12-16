@@ -70,10 +70,10 @@ stdio 客户端配置示例（Windows 下请把 command 写成安装后的 atlab
 工具（固定 8 个）：
 
 | 工具 | 作用 |
-| project_status() | 队列各状态计数、可认领数量、活跃/过期租约数、租约/看图/小目标/扫描参数、下一步提示 |
+| project_status() | 队列各状态计数、可认领数量、活跃/过期租约数、返工上限、看图/小目标/扫描参数、最近导出、下一步提示 |
 | claim_items(kind="auto", limit=1, lease_seconds=None) | 原子认领 1–4 条任务（auto 时 rework 优先）；返回 claim_id、item_id、task_type、宽高、current_revision、last_rejection；租约默认 1800 秒，范围 1–86400 |
 | get_item(item_id) | 单条任务详情：当前修订（整图归一化对象与 bbox）、历史修订摘要、审核记录、claim 与事件 |
-| scan_plan(item_id) | 必看分块计划：tiles[*].region（整图归一化）与 px_region、preset.return_long_side、告警 |
+| scan_plan(item_id) | 必看分块计划：tiles[*].region（整图归一化）与 px_region、preset.return_long_side、告警（alerts） |
 | view_image(item_id, claim_id, region=None, max_side=None, grid=False) | 看全图（省略 region）/分块/放大区域；返回 JPEG + 元数据（view_id、region、region_px、out 宽高、scale、is_full、coverage） |
 | preview_annotation(item_id, claim_id, objects) | 整图只读叠加预览 + 解析后的对象（含 bbox）+ errors/warnings/evidence/objects_digest/can_submit |
 | submit_annotation(item_id, claim_id, expected_revision, submission_id, objects, notes=None) | 提交修订并转 pending_review；返回 label_lines 与对象摘要 |

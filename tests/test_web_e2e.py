@@ -239,6 +239,16 @@ def test_review_accept_reject_keyboard_doubleclick_and_conflict(project, tmp_pat
         assert page.locator("#reason-list .reason-btn").count() == 7
         assert page.locator("#sub-reasons").is_hidden()
 
+        # 焦点在备注框时按 Esc 关闭面板后必须失焦，下一次单键 r 立即重新打开面板
+        page.fill("#reject-note", "临时备注")
+        assert page.evaluate("() => document.activeElement && document.activeElement.id") == "reject-note"
+        page.keyboard.press("Escape")
+        assert page.locator("#reject-panel").is_hidden()
+        page.keyboard.press("r")
+        page.wait_for_selector("#reject-panel:not([hidden])")
+        assert page.locator("#reject-panel").is_visible()
+        assert page.locator("#reject-note").input_value() == ""
+
         page.click("[data-reason='IMAGE_UNUSABLE']")
         assert page.locator("#sub-reasons").is_visible()
         assert page.locator("#sub-reasons .chip").count() == 4
@@ -368,3 +378,63 @@ def test_queue_filters_counts_warnings_and_empty_target(project, tmp_path, brows
         page.wait_for_selector("#actions:not([hidden])")
         assert page.locator("#actions").is_visible()
         context.close()
+
+
+@pytest.mark.e2e
+def test_overlay_visual_sizes_stay_constant_for_4k_item(project, tmp_path, browser):
+    item_4k = make_pending(project, tmp_path, "huge_4k.jpg", 3840, 2160, (200, 40, 40), color_id=0, vehicle=5)
+    ARTIFACTS.mkdir(parents=True, exist_ok=True)
+    app = create_app(project, mount_mcp=False)
+    with running_server(app) as base_url:
+        context = browser.new_context(viewport={"width": 1440, "height": 900})
+        try:
+            page = context.new_page()
+            page_errors = []
+            page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+            page.goto(base_url + "/", wait_until="load")
+            wait_detail(page, item_4k)
+            wait_image_for(page, item_4k, 3840, 2160)
+            assert page.get_attribute("#stage", "data-zoom") == "fit"
+            fit_pic = page.locator("#picture").bounding_box()
+            assert fit_pic is not None and fit_pic["width"] < 1000
+
+            measure_js = (
+                "() => { const label = document.querySelector('#overlay .obj-label').getBoundingClientRect();"
+                " const corner = document.querySelector('#overlay .corner').getBoundingClientRect();"
+                " const pic = document.querySelector('#picture').getBoundingClientRect();"
+                " return { labelW: label.width, labelH: label.height, cornerW: corner.width, cornerH: corner.height,"
+                " picW: pic.width, picH: pic.height }; }"
+            )
+            fit_sizes = page.evaluate(measure_js)
+            assert fit_sizes["labelH"] >= 10, fit_sizes
+            assert fit_sizes["cornerW"] >= 4 and fit_sizes["cornerH"] >= 4, fit_sizes
+            page.screenshot(path=str(ARTIFACTS / "review_4k_fit.png"))
+
+            page.click("#zoom-actual")
+            assert page.get_attribute("#stage", "data-zoom") == "actual"
+            page.wait_for_function("() => Math.abs(document.querySelector('#picture').getBoundingClientRect().width - 3840) < 2")
+            actual_box = page.locator("#picture").bounding_box()
+            overlay_box = page.locator("#overlay").bounding_box()
+            assert actual_box is not None and overlay_box is not None
+            assert abs(overlay_box["x"] - actual_box["x"]) < 1.5 and abs(overlay_box["y"] - actual_box["y"]) < 1.5
+            assert abs(overlay_box["width"] - actual_box["width"]) < 1.5 and abs(overlay_box["height"] - actual_box["height"]) < 1.5
+            actual_sizes = page.evaluate(measure_js)
+            assert 10 <= actual_sizes["labelH"] <= 24, actual_sizes
+            assert 4 <= actual_sizes["cornerW"] <= 14, actual_sizes
+
+            page.click("#zoom-fit")
+            assert page.get_attribute("#stage", "data-zoom") == "fit"
+            page.wait_for_function("(w) => document.querySelector('#picture').getBoundingClientRect().width < w", arg=fit_sizes["picW"] + 1)
+            refit_sizes = page.evaluate(measure_js)
+            assert refit_sizes["labelH"] >= 10, refit_sizes
+            assert refit_sizes["cornerW"] >= 4, refit_sizes
+
+            page.set_viewport_size({"width": 1200, "height": 900})
+            page.wait_for_function("(w) => Math.abs(document.querySelector('#picture').getBoundingClientRect().width - w) > 20", arg=fit_sizes["picW"])
+            resized = page.evaluate(measure_js)
+            assert resized["picW"] < fit_sizes["picW"] - 20, resized
+            assert resized["labelH"] >= 10, resized
+            assert resized["cornerW"] >= 4, resized
+            assert page_errors == []
+        finally:
+            context.close()

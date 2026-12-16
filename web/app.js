@@ -301,8 +301,7 @@
     } else {
       ro.hidden = false;
       ro.textContent = READONLY_NOTE[item.status] || ("当前状态 " + (STATUS_ZH[item.status] || item.status) + "，只读查看，不可审核。");
-      state.rejectOpen = false;
-      $("reject-panel").hidden = true;
+      resetRejectPanel();
     }
 
     var revHist = $("revision-history");
@@ -340,11 +339,35 @@
     refreshActionButtons();
   }
 
+  function overlayScale(item) {
+    var picture = $("picture");
+    var w = (item && item.width) ? item.width : 0;
+    var displayed = 0;
+    if (picture) {
+      displayed = picture.clientWidth || picture.getBoundingClientRect().width || 0;
+    }
+    if (!(displayed > 0) || !(w > 0) || !isFinite(displayed) || !isFinite(w)) return 1;
+    var k = displayed / w;
+    return (isFinite(k) && k > 0) ? k : 1;
+  }
+
+  function scaledDash(dash, k) {
+    if (!dash) return "";
+    var parts = dash.split(" ");
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      var v = parseFloat(parts[i]);
+      if (isFinite(v)) out.push(String(v / k));
+    }
+    return out.join(" ");
+  }
+
   function drawOverlay(item, objects) {
     var svg = $("overlay");
     while (svg.firstChild) svg.removeChild(svg.firstChild);
     var w = item.width;
     var h = item.height;
+    var k = overlayScale(item);
     svg.setAttribute("viewBox", "0 0 " + w + " " + h);
     svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
     for (var i = 0; i < objects.length; i++) {
@@ -360,8 +383,8 @@
       var y = bbox[1] * h;
       var bw = (bbox[2] - bbox[0]) * w;
       var bh = (bbox[3] - bbox[1]) * h;
-      var rectAttrs = { x: x, y: y, width: bw, height: bh, fill: "none", stroke: hex, "stroke-width": 1.5, "class": "obj-box" };
-      if (dash) rectAttrs["stroke-dasharray"] = dash;
+      var rectAttrs = { x: x, y: y, width: bw, height: bh, fill: "none", stroke: hex, "stroke-width": 1.5, "vector-effect": "non-scaling-stroke", "class": "obj-box" };
+      if (dash) rectAttrs["stroke-dasharray"] = scaledDash(dash, k);
       group.appendChild(svgEl("rect", rectAttrs));
 
       var corners = obj.corners || [];
@@ -370,42 +393,46 @@
         var cx = corner.x * w;
         var cy = corner.y * h;
         var pointAttrs = {
-          cx: cx, cy: cy, r: 3.2, stroke: hex, "stroke-width": 1.6,
+          cx: cx, cy: cy, r: 3.2 / k, stroke: hex, "stroke-width": 1.6, "vector-effect": "non-scaling-stroke",
           "class": "corner" + (corner.v < 2 ? " corner-low" : ""),
           "data-v": corner.v, "data-corner": CORNER_TAGS[c]
         };
         pointAttrs.fill = corner.v < 2 ? "none" : hex;
         group.appendChild(svgEl("circle", pointAttrs));
-        var dx = (c === 0 || c === 1) ? -6 : 6;
-        var dy = (c === 0 || c === 3) ? -5 : 12;
+        var dx = ((c === 0 || c === 1) ? -6 : 6) / k;
+        var dy = ((c === 0 || c === 3) ? -5 : 12) / k;
         group.appendChild(svgEl("text", {
-          x: cx + dx, y: cy + dy, "class": "corner-tag", fill: hex, "font-size": 11,
+          x: cx + dx, y: cy + dy, "class": "corner-tag", fill: hex, "font-size": 11 / k,
           "text-anchor": (c === 0 || c === 1) ? "end" : "start",
-          stroke: "#ffffff", "stroke-width": 3, "paint-order": "stroke"
+          stroke: "#ffffff", "stroke-width": 3 / k, "paint-order": "stroke"
         }, CORNER_TAGS[c]));
       }
 
-      var labelY = y - 8;
-      if (labelY < 16) labelY = y + bh + 16;
+      var labelY = y - 8 / k;
+      if (labelY < 16 / k) labelY = y + bh + 16 / k;
       group.appendChild(svgEl("text", {
-        x: Math.max(2, x), y: labelY, "class": "obj-label", fill: hex, "font-size": 13, "font-weight": 600,
-        stroke: "#ffffff", "stroke-width": 3, "paint-order": "stroke"
+        x: Math.max(2 / k, x), y: labelY, "class": "obj-label", fill: hex, "font-size": 13 / k, "font-weight": 600,
+        stroke: "#ffffff", "stroke-width": 3 / k, "paint-order": "stroke"
       }, colorZ + "·" + vehicleZ));
       svg.appendChild(group);
     }
   }
 
+  function redrawOverlay() {
+    if (!state.detail || !state.detail.item) return;
+    var rev = state.detail.active_revision;
+    var objects = (rev && rev.objects) ? rev.objects : [];
+    drawOverlay(state.detail.item, objects);
+  }
+
   function renderImage(detail) {
     var item = detail.item;
-    var rev = detail.active_revision;
-    var objects = (rev && rev.objects) ? rev.objects : [];
     var picture = $("picture");
     picture.src = "/api/items/" + encodeURIComponent(item.item_id) + "/image";
     picture.alt = item.item_id + " 规范图片";
     $("dims").textContent = item.width + "×" + item.height;
     $("stage-empty").hidden = true;
     $("stage").hidden = false;
-    drawOverlay(item, objects);
     state.overlay = true;
     state.zoom = "fit";
     applyViewState();
@@ -425,6 +452,7 @@
     $("zoom-actual").classList.toggle("is-active", state.zoom === "actual");
     $("zoom-actual").setAttribute("aria-pressed", state.zoom === "actual" ? "true" : "false");
     $("zoom-readout").textContent = state.zoom === "fit" ? "适配" : "1:1";
+    redrawOverlay();
   }
 
   function refreshActionButtons() {
@@ -456,7 +484,12 @@
     state.rejectOpen = false;
     state.selectedReason = null;
     state.selectedSubs = [];
-    $("reject-panel").hidden = true;
+    var panel = $("reject-panel");
+    var active = document.activeElement;
+    if (active && active !== document.body && panel && (active === panel || panel.contains(active))) {
+      if (active.blur) active.blur();
+    }
+    panel.hidden = true;
     $("reject-note").value = "";
     syncRejectPanel();
   }
@@ -686,6 +719,8 @@
       state.zoom = state.zoom === "fit" ? "actual" : "fit";
       applyViewState();
     });
+    $("picture").addEventListener("load", function () { redrawOverlay(); });
+    window.addEventListener("resize", function () { redrawOverlay(); });
     $("btn-accept").addEventListener("click", onAccept);
     $("btn-reject").addEventListener("click", openRejectPanel);
     $("btn-reject-submit").addEventListener("click", onRejectSubmit);

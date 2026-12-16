@@ -140,6 +140,10 @@ def create_app(project: Project, *, mount_mcp: bool = True, web_dir: str | Path 
         err = AppError("INVALID_ARGUMENT", "request validation failed", {"errors": jsonable_encoder(exc.errors())})
         return JSONResponse(status_code=422, content=err.to_dict())
 
+    @app.exception_handler(Exception)
+    async def _unhandled_error(_request: Request, _exc: Exception):
+        return JSONResponse(status_code=500, content=AppError("INTERNAL").to_dict())
+
     @app.get("/api/health")
     def health() -> dict[str, Any]:
         return {
