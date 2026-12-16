@@ -61,3 +61,36 @@ def rows(project, sql: str, *args):
         return [dict(r) for r in conn.execute(sql, args).fetchall()]
     finally:
         conn.close()
+
+
+def box_object(x0, y0, x1, y1, color=0, vehicle=5, view_id=None, v=(2, 2, 2, 2)):
+    obj = {
+        "color_id": color,
+        "vehicle_id": vehicle,
+        "corners": [
+            {"x": x0, "y": y0, "v": v[0]},
+            {"x": x0, "y": y1, "v": v[1]},
+            {"x": x1, "y": y1, "v": v[2]},
+            {"x": x1, "y": y0, "v": v[3]},
+        ],
+    }
+    if view_id is not None:
+        obj["view_id"] = view_id
+    return obj
+
+
+def ingest_named(project, tmp_path, specs: dict):
+    """specs: {filename: (width, height, color)} -> {filename: item_id}"""
+    import uuid
+
+    from atlabel.ingest import ingest
+
+    src = tmp_path / f"src_{uuid.uuid4().hex[:8]}"
+    for name, (w, h, color) in specs.items():
+        save_jpeg(src / name, w, h, color)
+    ingest(project, [src])
+    conn = project.db()
+    try:
+        return {r["original_name"]: r["item_id"] for r in conn.execute("SELECT original_name, item_id FROM item_sources")}
+    finally:
+        conn.close()
