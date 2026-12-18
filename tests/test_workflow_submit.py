@@ -114,16 +114,19 @@ def test_small_object_zoom_gate_and_warnings(project, tmp_path):
     bad = ev["insufficient_zoom"]
     assert len(bad) == 1 and bad[0]["object_index"] == 0 and bad[0]["required"] is True
     assert bad[0]["object_long_px"] == pytest.approx(24.0, abs=0.05)
+    assert bad[0]["suggested_max_side"] == 256
     min_region = bad[0]["min_region"]
 
     with pytest.raises(AppError) as zoom_err:
         workflow.submit_annotation(project, item_id, claim_id, 0, "z-1", [obj])
     assert zoom_err.value.code == "INSUFFICIENT_ZOOM"
-    assert "15%" in zoom_err.value.fix and "160px" in zoom_err.value.fix and "max_side=1600" in zoom_err.value.fix
+    assert "15%" in zoom_err.value.fix and "160px" in zoom_err.value.fix and "max_side=256" in zoom_err.value.fix
     assert "15%" not in zoom_err.value.message and "160" not in zoom_err.value.message
+    assert zoom_err.value.details["suggested_max_side"] == 256
     zobj = zoom_err.value.details["objects"][0]
     assert zobj["object_index"] == 0 and zobj["required"] is True
     assert zobj["min_region"] == pytest.approx(min_region, abs=1e-6)
+    assert zobj["suggested_max_side"] == 256
 
     # 宽松局部（对象在视图中 141px < 160）仍不合格
     workflow.view_image(project, item_id, claim_id, region=[576 / 1280, 379 / 1024, 678 / 1280, 440 / 1024], max_side=600)
@@ -132,11 +135,12 @@ def test_small_object_zoom_gate_and_warnings(project, tmp_path):
     assert still.value.code == "INSUFFICIENT_ZOOM"
     assert still.value.details["objects"][0]["best_view_long_px"] < 160
 
-    # 按 min_region + max_side=1600 重新放大后满足闸门
-    zoom, zoom_bytes = workflow.view_image(project, item_id, claim_id, region=min_region, max_side=1600)
+    # 按 min_region + 建议的最小 max_side（下限 256）重新放大后满足闸门，而不是一律放大到 1600
+    zoom, zoom_bytes = workflow.view_image(project, item_id, claim_id, region=min_region, max_side=256)
     assert zoom["region_px"] == [596, 396, 628, 424]
-    assert (zoom["out_width"], zoom["out_height"]) == (1600, 1400)
-    assert Image.open(io.BytesIO(zoom_bytes)).size == (1600, 1400)
+    assert (zoom["out_width"], zoom["out_height"]) == (256, 224)
+    assert zoom["max_side"] == 256 and zoom["requested_max_side"] == 256
+    assert Image.open(io.BytesIO(zoom_bytes)).size == (256, 224)
     # 用放大视图 view_id 重报角点：局部坐标 = (px - region_px) / region 尺寸
     local_corners = []
     for cx, cy, v in ((600, 400, 2), (600, 420, 2), (624, 420, 2), (624, 400, 2)):
@@ -181,7 +185,8 @@ def test_insufficient_zoom_error_reflects_configured_thresholds(project, tmp_pat
     assert err.code == "INSUFFICIENT_ZOOM"
     assert err.details["small_object_px"] == 40
     assert err.details["min_view_px"] == 120 and err.details["margin"] == 0.25
-    for token in ["25%", "120px", "max_side=1280"]:
+    assert err.details["suggested_max_side"] == 256
+    for token in ["25%", "120px", "max_side=256"]:
         assert token in err.fix
     for stale in ["15%", "1600", "160px"]:
         assert stale not in err.fix and stale not in err.message

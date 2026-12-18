@@ -5,6 +5,8 @@ import json
 import math
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 from uuid import uuid4
 
@@ -25,7 +27,7 @@ from .contracts import (
     validate_geometry,
 )
 from .errors import AppError
-from .imaging import open_canonical, region_norm_to_px, region_px_to_norm, render_preview, render_region
+from .imaging import open_canonical, output_size, region_norm_to_px, region_px_to_norm, render_preview, render_region
 from .project import Project, record_event, transaction, utc_iso
 from .scan import build_scan_plan
 
@@ -35,9 +37,52 @@ STATUSES = (
 )
 IMAGE_UNUSABLE_SUBREASONS = ("BLURRY", "DUPLICATE", "NO_ARMOR", "NOT_TARGET")
 
+BATCH_VIEW_MAX_REQUESTS = 12
+BATCH_PREVIEW_MAX_REQUESTS = 8
+BATCH_SUBMIT_MAX_REQUESTS = 8
+DEFAULT_BATCH_MAX_IMAGES = 16
+DEFAULT_BATCH_MAX_BYTES = 6_000_000
+MAX_BATCH_MAX_IMAGES = 64
+MAX_BATCH_MAX_BYTES = 64_000_000
+MAX_BATCH_REQUEST_BYTES = 2_000_000
+_BATCH_RENDER_WORKERS = 4
+
 
 def _now() -> float:
     return time.time()
+
+
+def _ms_since(start: float) -> float:
+    return round((time.perf_counter() - start) * 1000.0, 3)
+
+
+def _iso_to_ts(value: str) -> float | None:
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _int_in_range(value: Any, name: str, lo: int, hi: int) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or not (lo <= value <= hi):
+        raise AppError(
+            "INVALID_ARGUMENT",
+            f"{name} must be an integer in [{lo}, {hi}]",
+            {name: value},
+            fix=f"use {name} between {lo} and {hi}",
+        )
+    return value
+
+
+def _check_request_bytes(payload: Any, max_bytes: int = MAX_BATCH_REQUEST_BYTES) -> None:
+    size = len(json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8"))
+    if size > max_bytes:
+        raise AppError(
+            "BUDGET_EXCEEDED",
+            "batch request body is too large",
+            {"request_bytes": size, "max_request_bytes": max_bytes},
+            fix="把批量请求拆成更小的批次",
+        )
 
 
 def _status_counts(conn: sqlite3.Connection) -> dict[str, int]:
@@ -149,21 +194,73 @@ def _claim_views(conn: sqlite3.Connection, claim_id: str, item_id: str | None = 
 
 
 def _coverage(conn: sqlite3.Connection, item_id: str, claim_id: str, width: int, height: int, project: Project) -> dict[str, Any]:
-    plan = build_scan_plan(width, height, project.config)
-    viewed = {tuple(v["region_px"]) for v in _claim_views(conn, claim_id, item_id)}
+    cfg = project.config
+    plan = build_scan_plan(width, height, cfg)
+    views = _claim_views(conn, claim_id, item_id)
+    # 每个原图像素区域记录本 claim 历次视图中最大的实际输出长边；低清请求不覆盖高质量记录。
+    best: dict[tuple[int, int, int, int], int] = {}
+    for v in views:
+        key = tuple(int(x) for x in v["region_px"])
+        actual = max(int(v["out_width"]), int(v["out_height"]))
+        if actual > best.get(key, 0):
+            best[key] = actual
     full_px = (0, 0, width, height)
-    full_viewed = full_px in viewed
-    missing = [t for t in plan.tiles if tuple(t.px_region) not in viewed]
-    covered = [t.index for t in plan.tiles if tuple(t.px_region) in viewed]
+    full_required = min(max(width, height), cfg.view_default_max_side)
+    tile_target = plan.preset.return_long_side
+    tile_by_px = {tuple(int(x) for x in t.px_region): t for t in plan.tiles}
+    full_tile = tile_by_px.get(full_px)
+    full_threshold = max(full_required, min(max(width, height), tile_target)) if full_tile is not None else full_required
+    full_actual = best.get(full_px, 0)
+    full_viewed = full_actual >= full_threshold
+    tiles_covered: list[int] = []
+    tiles_missing: list[int] = []
+    missing_tiles: list[dict[str, Any]] = []
+    low_resolution_views: list[dict[str, Any]] = []
+    for t in plan.tiles:
+        key = tuple(int(x) for x in t.px_region)
+        native = max(key[2] - key[0], key[3] - key[1])
+        # 阈值不超过区域原生长边，避免为了“达标”做无信息上采样；预设 return_long_side 是目标清晰度上限。
+        required = min(tile_target, native)
+        if key == full_px:
+            required = max(required, full_required)
+        actual = best.get(key, 0)
+        if actual >= required:
+            tiles_covered.append(t.index)
+            continue
+        tiles_missing.append(t.index)
+        missing_tiles.append({"index": t.index, "label": t.label, "region": t.region, "px_region": t.px_region})
+        if actual > 0:
+            low_resolution_views.append({
+                "tile_index": t.index,
+                "is_full": key == full_px,
+                "label": t.label,
+                "region": region_px_to_norm(list(key), width, height),
+                "px_region": list(key),
+                "actual_long_side": actual,
+                "required_long_side": required,
+                "retry_max_side": min(cfg.view_max_side, max(required, cfg.view_min_side)),
+            })
+    if full_tile is None and 0 < full_actual < full_threshold:
+        low_resolution_views.append({
+            "tile_index": None,
+            "is_full": True,
+            "label": "full",
+            "region": [0.0, 0.0, 1.0, 1.0],
+            "px_region": [0, 0, width, height],
+            "actual_long_side": full_actual,
+            "required_long_side": full_threshold,
+            "retry_max_side": min(cfg.view_max_side, max(full_threshold, cfg.view_min_side)),
+        })
+    low_resolution_views.sort(key=lambda e: (-1 if e["tile_index"] is None else e["tile_index"]))
     return {
         "full_viewed": full_viewed,
+        "full_required_long_side": full_threshold,
         "tiles_total": plan.tile_count,
-        "tiles_covered": covered,
-        "tiles_missing": [t.index for t in missing],
-        "missing_tiles": [
-            {"index": t.index, "label": t.label, "region": t.region, "px_region": t.px_region} for t in missing
-        ],
-        "coverage_complete": full_viewed and not missing,
+        "tiles_covered": tiles_covered,
+        "tiles_missing": tiles_missing,
+        "missing_tiles": missing_tiles,
+        "low_resolution_views": low_resolution_views,
+        "coverage_complete": full_viewed and not tiles_missing,
     }
 
 
@@ -273,6 +370,74 @@ def project_status(project: Project) -> dict[str, Any]:
     }
 
 
+def _validate_claim_args(kind: str, limit: int, lease_seconds: int | None, default_lease: int) -> int:
+    if kind not in ("auto", "first", "rework"):
+        raise AppError("INVALID_ARGUMENT", "kind must be one of auto, first, rework", {"kind": kind})
+    if not isinstance(limit, int) or isinstance(limit, bool) or not (1 <= limit <= 4):
+        raise AppError("INVALID_ARGUMENT", "limit must be an integer in [1, 4]", {"limit": limit})
+    lease = default_lease if lease_seconds is None else lease_seconds
+    if not isinstance(lease, int) or isinstance(lease, bool) or not (1 <= lease <= 86400):
+        raise AppError("INVALID_ARGUMENT", "lease_seconds must be an integer in [1, 86400]", {"lease_seconds": lease_seconds})
+    return lease
+
+
+def _select_claimable(conn: sqlite3.Connection, kind: str, limit: int) -> list[tuple[str, sqlite3.Row]]:
+    tasks: list[tuple[str, sqlite3.Row]] = []
+    if kind in ("auto", "rework"):
+        rows = conn.execute(
+            "SELECT * FROM items WHERE status = 'rework' ORDER BY updated_at ASC, item_id ASC LIMIT ?", (limit,)
+        ).fetchall()
+        tasks.extend(("rework", r) for r in rows)
+    if kind in ("auto", "first") and len(tasks) < limit:
+        rows = conn.execute(
+            "SELECT * FROM items WHERE status = 'queued' ORDER BY updated_at ASC, item_id ASC LIMIT ?",
+            (limit - len(tasks),),
+        ).fetchall()
+        tasks.extend(("first", r) for r in rows)
+    return tasks
+
+
+def _create_claims(
+    conn: sqlite3.Connection,
+    project: Project,
+    tasks: Sequence[tuple[str, sqlite3.Row]],
+    lease: int,
+    actor: str | None,
+    model: str | None,
+    run_id: str | None,
+    now: float,
+    batch_id: str | None = None,
+) -> list[dict[str, Any]]:
+    claims: list[dict[str, Any]] = []
+    started = time.perf_counter()
+    for task_type, item in tasks:
+        claim_id = uuid4().hex
+        new_status = "in_progress" if task_type == "first" else "in_progress_rework"
+        conn.execute(
+            "UPDATE items SET status = ?, updated_at = ? WHERE item_id = ?",
+            (new_status, utc_iso(now), item["item_id"]),
+        )
+        conn.execute(
+            "INSERT INTO claims(claim_id, item_id, task_type, actor, model, run_id, lease_seconds, "
+            "lease_expires_at, status, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)",
+            (claim_id, item["item_id"], task_type, actor, model, run_id, lease, now + lease, utc_iso(now)),
+        )
+        claim = conn.execute("SELECT * FROM claims WHERE claim_id = ?", (claim_id,)).fetchone()
+        fresh_item = conn.execute("SELECT * FROM items WHERE item_id = ?", (item["item_id"],)).fetchone()
+        event_payload: dict[str, Any] = {
+            "task_type": task_type, "actor": actor, "model": model, "run_id": run_id,
+            "lease_seconds": lease, "claim_ms": _ms_since(started),
+        }
+        if batch_id is not None:
+            event_payload["batch_id"] = batch_id
+        record_event(
+            conn, "claimed", item_id=item["item_id"], claim_id=claim_id,
+            payload=event_payload, ts=now,
+        )
+        claims.append(_claim_payload(conn, fresh_item, claim, project.config.guideline_version))
+    return claims
+
+
 def claim_items(
     project: Project,
     kind: str = "auto",
@@ -282,51 +447,14 @@ def claim_items(
     model: str | None = None,
     run_id: str | None = None,
 ) -> dict[str, Any]:
-    if kind not in ("auto", "first", "rework"):
-        raise AppError("INVALID_ARGUMENT", "kind must be one of auto, first, rework", {"kind": kind})
-    if not isinstance(limit, int) or isinstance(limit, bool) or not (1 <= limit <= 4):
-        raise AppError("INVALID_ARGUMENT", "limit must be an integer in [1, 4]", {"limit": limit})
-    lease = project.config.lease_seconds if lease_seconds is None else lease_seconds
-    if not isinstance(lease, int) or isinstance(lease, bool) or not (1 <= lease <= 86400):
-        raise AppError("INVALID_ARGUMENT", "lease_seconds must be an integer in [1, 86400]", {"lease_seconds": lease_seconds})
+    lease = _validate_claim_args(kind, limit, lease_seconds, project.config.lease_seconds)
     conn = project.db()
     try:
         with transaction(conn):
             now = _now()
             _expire_leases(conn, now)
-            tasks: list[tuple[str, sqlite3.Row]] = []
-            if kind in ("auto", "rework"):
-                rows = conn.execute(
-                    "SELECT * FROM items WHERE status = 'rework' ORDER BY updated_at ASC, item_id ASC LIMIT ?", (limit,)
-                ).fetchall()
-                tasks.extend(("rework", r) for r in rows)
-            if kind in ("auto", "first") and len(tasks) < limit:
-                rows = conn.execute(
-                    "SELECT * FROM items WHERE status = 'queued' ORDER BY updated_at ASC, item_id ASC LIMIT ?",
-                    (limit - len(tasks),),
-                ).fetchall()
-                tasks.extend(("first", r) for r in rows)
-            claims: list[dict[str, Any]] = []
-            for task_type, item in tasks:
-                claim_id = uuid4().hex
-                new_status = "in_progress" if task_type == "first" else "in_progress_rework"
-                conn.execute(
-                    "UPDATE items SET status = ?, updated_at = ? WHERE item_id = ?",
-                    (new_status, utc_iso(now), item["item_id"]),
-                )
-                conn.execute(
-                    "INSERT INTO claims(claim_id, item_id, task_type, actor, model, run_id, lease_seconds, "
-                    "lease_expires_at, status, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)",
-                    (claim_id, item["item_id"], task_type, actor, model, run_id, lease, now + lease, utc_iso(now)),
-                )
-                claim = conn.execute("SELECT * FROM claims WHERE claim_id = ?", (claim_id,)).fetchone()
-                fresh_item = conn.execute("SELECT * FROM items WHERE item_id = ?", (item["item_id"],)).fetchone()
-                record_event(
-                    conn, "claimed", item_id=item["item_id"], claim_id=claim_id,
-                    payload={"task_type": task_type, "actor": actor, "model": model, "run_id": run_id, "lease_seconds": lease},
-                    ts=now,
-                )
-                claims.append(_claim_payload(conn, fresh_item, claim, project.config.guideline_version))
+            tasks = _select_claimable(conn, kind, limit)
+            claims = _create_claims(conn, project, tasks, lease, actor, model, run_id, now)
             counts = _status_counts(conn)
         payload: dict[str, Any] = {
             "ok": True,
@@ -338,6 +466,7 @@ def claim_items(
             payload["next_step"] = (
                 "先读取 atlabel://guideline 与 atlabel://schema；对每条任务调用 scan_plan(item_id)，"
                 "再按 全图 view_image → 全部分块 view_image → 候选局部放大 → preview_annotation → submit_annotation 执行。"
+                "多图可用 get_annotation_batch 一次领取并取图；preview 只在最终检查时调用。"
             )
         else:
             payload["next_step"] = "当前没有可认领任务。停止，或等待人工复核后再调用 claim_items。"
@@ -416,47 +545,65 @@ def get_item(project: Project, item_id: str) -> dict[str, Any]:
     }
 
 
-def get_scan_plan(project: Project, item_id: str) -> dict[str, Any]:
-    conn = project.db()
-    try:
-        item = _item_or_404(conn, item_id)
-    finally:
-        conn.close()
-    plan = build_scan_plan(item["width"], item["height"], project.config)
+def _scan_payload_fields(item_id: str, width: int, height: int, flags: list[str], cfg: ProjectConfig) -> dict[str, Any]:
+    plan = build_scan_plan(width, height, cfg)
     payload = plan.model_dump(mode="json")
+    full_px = (0, 0, width, height)
+    full_is_tile = any(tuple(int(x) for x in t.px_region) == full_px for t in plan.tiles)
+    full_native_required = min(max(width, height), cfg.view_default_max_side)
+    full_required = max(full_native_required, min(max(width, height), plan.preset.return_long_side)) if full_is_tile else full_native_required
     payload.update(
         {
             "ok": True,
             "item_id": item_id,
-            "width": item["width"],
-            "height": item["height"],
-            "flags": json.loads(item["flags_json"]),
+            "width": width,
+            "height": height,
+            "flags": flags,
+            "required_long_side": {
+                "full": full_required,
+                "tile_target": plan.preset.return_long_side,
+                "tile_rule": "每块实际阈值 = min(tile_target, 该分块原生长边)；全图与分块同区域时取较高值",
+            },
             "usage": (
-                "先 view_image(region 省略) 看全图；再对 tiles 中每个分块以相同 region 调用 view_image，"
-                "max_side 用 preset.return_long_side。全图不能替代分块覆盖；分块由原图宽高动态计算。"
+                "先 view_image(region 省略) 看全图；省略 max_side 时取 min(view_default_max_side, 请求区域原生长边)，"
+                "不做无信息上采样。再对 tiles 中每个分块以相同 region 调用 view_image，max_side 可用 preset.return_long_side；"
+                "每块实际清晰度阈值=min(return_long_side, 该块原生长边)。全图与分块区域相同时，一次足够清晰的请求同时满足两者；"
+                "全图不能替代其他分块覆盖；分块由原图宽高动态计算。"
             ),
         }
     )
     return payload
 
 
-def view_image(
-    project: Project,
-    item_id: str,
-    claim_id: str,
-    region: Sequence[float] | None = None,
-    max_side: int | None = None,
-    grid: bool = False,
-) -> tuple[dict[str, Any], bytes]:
+def _scan_plan_payload(item: sqlite3.Row, project: Project) -> dict[str, Any]:
+    return _scan_payload_fields(item["item_id"], item["width"], item["height"], json.loads(item["flags_json"]), project.config)
+
+
+def get_scan_plan(project: Project, item_id: str) -> dict[str, Any]:
+    conn = project.db()
+    try:
+        item = _item_or_404(conn, item_id)
+    finally:
+        conn.close()
+    return _scan_plan_payload(item, project)
+
+
+def _view_plan(
+    project: Project, item: sqlite3.Row, region: Sequence[float] | None, max_side: int | None, grid: bool
+) -> dict[str, Any]:
     cfg = project.config
-    side = cfg.view_default_max_side if max_side is None else max_side
-    if not isinstance(side, int) or isinstance(side, bool) or not (cfg.view_min_side <= side <= cfg.view_max_side):
-        raise AppError(
-            "INVALID_ARGUMENT",
-            f"max_side must be an integer in [{cfg.view_min_side}, {cfg.view_max_side}]",
-            {"max_side": max_side},
-            fix=f"use max_side between {cfg.view_min_side} and {cfg.view_max_side}",
-        )
+    requested: int | None
+    if max_side is None:
+        requested = None
+    else:
+        if not isinstance(max_side, int) or isinstance(max_side, bool) or not (cfg.view_min_side <= max_side <= cfg.view_max_side):
+            raise AppError(
+                "INVALID_ARGUMENT",
+                f"max_side must be an integer in [{cfg.view_min_side}, {cfg.view_max_side}]",
+                {"max_side": max_side},
+                fix=f"use max_side between {cfg.view_min_side} and {cfg.view_max_side}",
+            )
+        requested = max_side
     if region is None:
         request_region = [0.0, 0.0, 1.0, 1.0]
     else:
@@ -475,60 +622,118 @@ def view_image(
                 "region must satisfy 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1 (full-image normalized coordinates)",
                 {"region": request_region},
             )
+    width, height = item["width"], item["height"]
+    px_box = region_norm_to_px(request_region, width, height)
+    native_long = max(px_box[2] - px_box[0], px_box[3] - px_box[1])
+    # 省略 max_side 时不上采样：取默认上限与请求区域原生长边的较小值；显式 max_side 仍可放大。
+    side = requested if requested is not None else max(1, min(cfg.view_default_max_side, native_long))
+    region_norm = region_px_to_norm(px_box, width, height)
+    return {
+        "region_norm": region_norm,
+        "px_box": px_box,
+        "side": side,
+        "requested_max_side": requested,
+        "grid": bool(grid),
+        "is_full": px_box == [0, 0, width, height],
+        "width": width,
+        "height": height,
+        "native_long": native_long,
+    }
+
+
+def _render_view_file(path: Any, px_box: Sequence[int], side: int, grid: bool) -> tuple[Any, float]:
+    img = open_canonical(path)
+    started = time.perf_counter()
+    rendered = render_region(img, px_box, side, grid=grid)
+    return rendered, _ms_since(started)
+
+
+def _insert_view(
+    conn: sqlite3.Connection,
+    project: Project,
+    item_id: str,
+    claim_id: str,
+    plan: dict[str, Any],
+    rendered: Any,
+    render_ms: float,
+    started: float,
+) -> dict[str, Any]:
+    width, height = plan["width"], plan["height"]
+    px_box = plan["px_box"]
+    region_norm = plan["region_norm"]
+    side = plan["side"]
+    is_full = plan["is_full"]
+    view_id = uuid4().hex
+    image_bytes = len(rendered.data)
+    with transaction(conn):
+        now = _now()
+        _expire_leases(conn, now)
+        claim = _require_claim(conn, item_id, claim_id, now)
+        item = _item_or_404(conn, item_id)
+        if item["width"] != width or item["height"] != height:  # pragma: no cover - 规范图不可变
+            raise AppError("INTERNAL", "item dimensions changed during view rendering")
+        scale = rendered.width / (px_box[2] - px_box[0])
+        conn.execute(
+            "INSERT INTO views(view_id, item_id, claim_id, region_norm_json, region_px_json, out_width, out_height, "
+            "scale, is_full, grid, max_side, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                view_id, item_id, claim_id, json.dumps(region_norm), json.dumps(px_box),
+                rendered.width, rendered.height, scale, int(is_full), int(plan["grid"]), side, utc_iso(now),
+            ),
+        )
+        conn.execute("UPDATE claims SET lease_expires_at = ? WHERE claim_id = ?", (now + claim["lease_seconds"], claim_id))
+        total_ms = _ms_since(started)
+        record_event(
+            conn, "view_created", item_id=item_id, claim_id=claim_id,
+            payload={
+                "view_id": view_id, "region_px": px_box, "out": [rendered.width, rendered.height],
+                "is_full": is_full, "grid": plan["grid"], "max_side": side,
+                "requested_max_side": plan["requested_max_side"], "image_bytes": image_bytes,
+                "render_ms": render_ms, "total_ms": total_ms,
+            },
+            ts=now,
+        )
+        coverage = _coverage(conn, item_id, claim_id, width, height, project)
+    return {
+        "ok": True,
+        "view_id": view_id,
+        "item_id": item_id,
+        "claim_id": claim_id,
+        "region": region_norm,
+        "region_px": px_box,
+        "out_width": rendered.width,
+        "out_height": rendered.height,
+        "scale": scale,
+        "is_full": is_full,
+        "grid": plan["grid"],
+        "max_side": side,
+        "requested_max_side": plan["requested_max_side"],
+        "image_bytes": image_bytes,
+        "coverage": coverage,
+        "note": (
+            "对象带该 view_id 时，角点 x,y 按本返回图的 [0,1] 归一化坐标提交，服务端线性映射回整图；"
+            "不带 view_id 时按整图归一化坐标解释。region 始终是整图归一化坐标。"
+            "省略 max_side 时不会上采样；放大目标需显式给 max_side，小目标用所需最小 max_side 即可。"
+        ),
+    }
+
+
+def view_image(
+    project: Project,
+    item_id: str,
+    claim_id: str,
+    region: Sequence[float] | None = None,
+    max_side: int | None = None,
+    grid: bool = False,
+) -> tuple[dict[str, Any], bytes]:
     conn = project.db()
     try:
         item = _item_or_404(conn, item_id)
         _require_claim(conn, item_id, claim_id, _now())
-        width, height = item["width"], item["height"]
-        px_box = region_norm_to_px(request_region, width, height)
-        img = open_canonical(project.image_path(item["rel_path"]))
-        rendered = render_region(img, px_box, side, grid=grid)
-        region_norm = region_px_to_norm(px_box, width, height)
-        is_full = px_box == [0, 0, width, height]
-        view_id = uuid4().hex
-        with transaction(conn):
-            now = _now()
-            _expire_leases(conn, now)
-            claim = _require_claim(conn, item_id, claim_id, now)
-            item = _item_or_404(conn, item_id)
-            if item["width"] != width or item["height"] != height:  # pragma: no cover - 规范图不可变
-                raise AppError("INTERNAL", "item dimensions changed during view rendering")
-            scale = rendered.width / (px_box[2] - px_box[0])
-            conn.execute(
-                "INSERT INTO views(view_id, item_id, claim_id, region_norm_json, region_px_json, out_width, out_height, "
-                "scale, is_full, grid, max_side, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    view_id, item_id, claim_id, json.dumps(region_norm), json.dumps(px_box),
-                    rendered.width, rendered.height, scale, int(is_full), int(bool(grid)), side, utc_iso(now),
-                ),
-            )
-            conn.execute("UPDATE claims SET lease_expires_at = ? WHERE claim_id = ?", (now + claim["lease_seconds"], claim_id))
-            record_event(
-                conn, "view_created", item_id=item_id, claim_id=claim_id,
-                payload={"view_id": view_id, "region_px": px_box, "out": [rendered.width, rendered.height],
-                         "is_full": is_full, "grid": bool(grid)},
-                ts=now,
-            )
-            coverage = _coverage(conn, item_id, claim_id, width, height, project)
-        payload = {
-            "ok": True,
-            "view_id": view_id,
-            "item_id": item_id,
-            "claim_id": claim_id,
-            "region": region_norm,
-            "region_px": px_box,
-            "out_width": rendered.width,
-            "out_height": rendered.height,
-            "scale": scale,
-            "is_full": is_full,
-            "grid": bool(grid),
-            "max_side": side,
-            "coverage": coverage,
-            "note": (
-                "对象带该 view_id 时，角点 x,y 按本返回图的 [0,1] 归一化坐标提交，服务端线性映射回整图；"
-                "不带 view_id 时按整图归一化坐标解释。region 始终是整图归一化坐标。"
-            ),
-        }
+        plan = _view_plan(project, item, region, max_side, grid)
+        started = time.perf_counter()
+        rendered, render_ms = _render_view_file(project.image_path(item["rel_path"]), plan["px_box"], plan["side"], plan["grid"])
+        payload = _insert_view(conn, project, item_id, claim_id, plan, rendered, render_ms, started)
         return payload, rendered.data
     finally:
         conn.close()
@@ -577,13 +782,26 @@ def _zoom_status(
     x1 = min(float(width), obj.bbox[2] * width + margin_px)
     y1 = min(float(height), obj.bbox[3] * height + margin_px)
     required = long_px < config.small_object_px
+    # min_region 会按整数像素取整后再渲染；建议 max_side 必须按取整后的区域计算，否则可能差 1px 不过闸。
+    raw_region = [x0 / width, y0 / height, x1 / width, y1 / height]
+    px_box = region_norm_to_px(raw_region, width, height)
+    min_region = region_px_to_norm(px_box, width, height)
+    region_long_px = float(max(px_box[2] - px_box[0], px_box[3] - px_box[1]))
+    if long_px > 0:
+        needed_side = config.small_object_min_view_px * region_long_px / long_px
+        suggested = int(math.ceil(needed_side - 1e-9))
+    else:
+        suggested = config.view_max_side
+    suggested = min(config.view_max_side, max(config.view_min_side, suggested))
     info: dict[str, Any] = {
         "object_long_px": round(long_px, 3),
         "required": required,
         "ok": True,
         "min_view_px": config.small_object_min_view_px,
-        "min_region": [x0 / width, y0 / height, x1 / width, y1 / height],
-        "min_region_px": [round(x0, 3), round(y0, 3), round(x1, 3), round(y1, 3)],
+        "min_region": min_region,
+        "min_region_px": px_box,
+        "min_region_long_px": round(region_long_px, 3),
+        "suggested_max_side": suggested,
         "best_view_long_px": 0.0,
         "qualifying_view_ids": [],
     }
@@ -652,10 +870,26 @@ def _request_digest(item_id: str, claim_id: str, expected_revision: int, objects
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+def _validate_geometry(resolved: Sequence[ResolvedObject], width: int, height: int, cfg: ProjectConfig):
+    return validate_geometry(
+        resolved, width, height,
+        corner_min_vector_px=cfg.corner_order_min_vector_px,
+        corner_axis_min_cos=cfg.corner_order_axis_min_cos,
+        edge_pairing_suspect_ratio=cfg.edge_pairing_suspect_ratio,
+    )
+
+
 def preview_annotation(
-    project: Project, item_id: str, claim_id: str, objects: Sequence[Mapping[str, Any]] | None
-) -> tuple[dict[str, Any], bytes]:
+    project: Project,
+    item_id: str,
+    claim_id: str,
+    objects: Sequence[Mapping[str, Any]] | None,
+    include_image: bool = True,
+) -> tuple[dict[str, Any], bytes | None]:
+    if not isinstance(include_image, bool):
+        raise AppError("INVALID_ARGUMENT", "include_image must be a boolean", {"include_image": include_image})
     cfg = project.config
+    started = time.perf_counter()
     conn = project.db()
     try:
         item = _item_or_404(conn, item_id)
@@ -664,15 +898,26 @@ def preview_annotation(
         views = _claim_views(conn, claim_id, item_id)
         view_map = {v["view_id"]: tuple(v["region"]) for v in views}
         resolved = _resolve_or_error(objects, view_map)
-        errors, warnings = validate_geometry(resolved, width, height)
+        errors, warnings = _validate_geometry(resolved, width, height, cfg)
         digest = objects_digest(resolved)
         zoom = _zoom_report(resolved, width, height, views, cfg)
         small_failures = [z for z in zoom if z["required"] and not z["ok"]]
-        img = open_canonical(project.image_path(item["rel_path"]))
-        rendered = render_preview(img, resolved, cfg.view_default_max_side, width, height)
+        render_side = min(cfg.view_default_max_side, max(width, height))
+        out_w, out_h = output_size(width, height, render_side)
+        rendered_data: bytes | None = None
+        image_bytes = 0
+        render_ms = 0.0
+        if include_image:
+            img = open_canonical(project.image_path(item["rel_path"]))
+            render_started = time.perf_counter()
+            rendered = render_preview(img, resolved, render_side, width, height)
+            render_ms = _ms_since(render_started)
+            rendered_data = rendered.data
+            image_bytes = len(rendered_data)
+            out_w, out_h = rendered.width, rendered.height
         ok = not errors
         obj_dump = [o.model_dump(mode="json") for o in resolved]
-        result_meta = {"objects_digest": digest, "errors": errors, "warnings": warnings}
+        result_meta = {"objects_digest": digest, "errors": errors, "warnings": warnings, "include_image": include_image}
         with transaction(conn):
             now = _now()
             _expire_leases(conn, now)
@@ -686,7 +931,12 @@ def preview_annotation(
             conn.execute("UPDATE claims SET lease_expires_at = ? WHERE claim_id = ?", (now + claim["lease_seconds"], claim_id))
             record_event(
                 conn, "preview_rendered", item_id=item_id, claim_id=claim_id,
-                payload={"objects_digest": digest, "ok": ok, "errors": len(errors), "warnings": len(warnings)}, ts=now,
+                payload={
+                    "objects_digest": digest, "ok": ok, "errors": len(errors), "warnings": len(warnings),
+                    "include_image": include_image, "image_bytes": image_bytes, "render_ms": render_ms,
+                    "total_ms": _ms_since(started), "out": [out_w, out_h],
+                },
+                ts=now,
             )
             coverage = _coverage(conn, item_id, claim_id, width, height, project)
         can_submit = ok and coverage["coverage_complete"] and not small_failures
@@ -698,22 +948,31 @@ def preview_annotation(
             "objects_digest": digest,
             "objects": obj_dump,
             "pixel_size": [width, height],
-            "out_width": rendered.width,
-            "out_height": rendered.height,
+            "out_width": out_w,
+            "out_height": out_h,
+            "image_included": include_image,
+            "image_bytes": image_bytes,
             "errors": errors,
             "warnings": warnings,
             "evidence": {
+                "full_viewed": coverage["full_viewed"],
+                "full_required_long_side": coverage["full_required_long_side"],
                 "coverage_complete": coverage["coverage_complete"],
                 "tiles_missing": coverage["tiles_missing"],
+                "low_resolution_views": coverage["low_resolution_views"],
                 "small_objects_ok": not small_failures,
                 "insufficient_zoom": small_failures,
                 "preview_ok": ok,
                 "can_submit": can_submit,
             },
             "can_submit": can_submit,
-            "note": "整图坐标叠加预览：核对对象编号、颜色/车型文字、LT/LB/RB/RT 与框。提交对象必须与 preview_digest 一致；改动任何对象后重新预览。",
+            "note": (
+                "整图坐标叠加预览（长边封顶为 min(view_default_max_side, 原图长边)）：核对对象编号、颜色/车型文字、"
+                "LT/LB/RB/RT 与框。create/预览只在最终检查时调用；提交对象必须与 preview_digest 一致，改动任何对象后重新预览。"
+                "若只需摘要可传 include_image=false。"
+            ),
         }
-        return payload, rendered.data
+        return payload, rendered_data
     finally:
         conn.close()
 
@@ -728,6 +987,7 @@ def submit_annotation(
     notes: str | None = None,
 ) -> dict[str, Any]:
     cfg = project.config
+    started = time.perf_counter()
     if not isinstance(submission_id, str) or not (1 <= len(submission_id) <= 128):
         raise AppError("INVALID_ARGUMENT", "submission_id must be a non-empty string of at most 128 chars", {"submission_id": submission_id}, fix="use a fresh unique submission_id per submit attempt")
     if not isinstance(expected_revision, int) or isinstance(expected_revision, bool) or expected_revision < 0:
@@ -773,7 +1033,7 @@ def submit_annotation(
             view_map = {v["view_id"]: tuple(v["region"]) for v in views}
             resolved = _resolve_or_error(raw, view_map)
             width, height = item["width"], item["height"]
-            errors, warnings = validate_geometry(resolved, width, height)
+            errors, warnings = _validate_geometry(resolved, width, height, cfg)
             if errors:
                 raise AppError("GEOMETRY_INVALID", "annotation geometry validation failed", {"errors": errors})
             coverage = _coverage(conn, item_id, claim_id, width, height, project)
@@ -785,24 +1045,33 @@ def submit_annotation(
                         "full_viewed": coverage["full_viewed"],
                         "tiles_missing": coverage["tiles_missing"],
                         "missing_tiles": coverage["missing_tiles"],
+                        "low_resolution_views": coverage["low_resolution_views"],
                     },
+                    fix=(
+                        "按 details.missing_tiles 补看缺失分块；若 low_resolution_views 非空，"
+                        "对其中每个区域用 view_image(region=region, max_side=retry_max_side) 补看（低清视图不计覆盖）"
+                    ),
                 )
             zoom = _zoom_report(resolved, width, height, views, cfg)
             failures = [z for z in zoom if z["required"] and not z["ok"]]
             if failures:
                 margin_pct = int(round(cfg.small_object_margin * 100))
+                suggested = max(int(z["suggested_max_side"]) for z in failures)
                 raise AppError(
                     "INSUFFICIENT_ZOOM",
                     "small object(s) require a qualifying zoomed view of this claim before submitting",
                     {
                         "objects": failures,
+                        "suggested_max_side": suggested,
                         "small_object_px": cfg.small_object_px,
                         "min_view_px": cfg.small_object_min_view_px,
                         "margin": cfg.small_object_margin,
                     },
                     fix=(
-                        f"对 details.objects 中每个对象，用 view_image 请求 min_region（或更大并仍满足四边 >= {margin_pct}% 对象长边边距的区域）"
-                        f"与 max_side={cfg.view_max_side}（对象在返回图中长边需 >= {cfg.small_object_min_view_px:g}px），然后用新 view_id 提交角点"
+                        f"对 details.objects 中每个对象，用 view_image 请求 min_region（或更大并仍满足四边 >= {margin_pct}% 对象长边边距的区域），"
+                        f"max_side 用该对象的 suggested_max_side（对象在返回图中长边需 >= {cfg.small_object_min_view_px:g}px；"
+                        f"本次最大建议 max_side={suggested}，范围 {cfg.view_min_side}-{cfg.view_max_side}），再用新 view_id 提交角点；"
+                        "不要为了读取 min_region 提前调用 preview"
                     ),
                 )
             digest = objects_digest(resolved)
@@ -868,10 +1137,16 @@ def submit_annotation(
                 "VALUES(?, ?, ?, ?, ?, ?, ?)",
                 (submission_id, item_id, claim_id, request_digest, json.dumps(response, ensure_ascii=False), revision_no, created),
             )
+            claim_ts = _iso_to_ts(claim["created_at"])
             record_event(
                 conn, "submitted", item_id=item_id, claim_id=claim_id,
-                payload={"revision_no": revision_no, "objects_digest": digest, "object_count": len(resolved),
-                         "warnings": len(warnings), "submission_id": submission_id},
+                payload={
+                    "revision_no": revision_no, "objects_digest": digest, "object_count": len(resolved),
+                    "warnings": len(warnings), "submission_id": submission_id,
+                    "label_bytes": len(label_text.encode("utf-8")),
+                    "total_ms": _ms_since(started),
+                    "since_claim_ms": round(max(0.0, (now - claim_ts) * 1000.0), 3) if claim_ts is not None else None,
+                },
                 ts=now,
             )
             return response
@@ -882,6 +1157,7 @@ def submit_annotation(
 def confirm_discard(
     project: Project, item_id: str, claim_id: str, reason_code: str, note: str | None = None
 ) -> dict[str, Any]:
+    started = time.perf_counter()
     if reason_code not in DISCARD_REASONS:
         raise AppError("INVALID_ARGUMENT", f"reason_code must be one of {list(DISCARD_REASONS)}", {"reason_code": reason_code}, fix="choose one of " + ", ".join(DISCARD_REASONS))
     if note is not None and (not isinstance(note, str) or len(note) > 2000):
@@ -921,7 +1197,9 @@ def confirm_discard(
                         "full_viewed": coverage["full_viewed"],
                         "tiles_missing": coverage["tiles_missing"],
                         "missing_tiles": coverage["missing_tiles"],
+                        "low_resolution_views": coverage["low_resolution_views"],
                     },
+                    fix="按 details.missing_tiles 补看缺失分块；若 low_resolution_views 非空，用 retry_max_side 补看后再确认丢弃",
                 )
             created = utc_iso(now)
             conn.execute(
@@ -931,7 +1209,7 @@ def confirm_discard(
             conn.execute("UPDATE claims SET status = 'discarded', closed_at = ? WHERE claim_id = ?", (created, claim_id))
             record_event(
                 conn, "discarded", item_id=item_id, claim_id=claim_id,
-                payload={"reason_code": reason_code, "note": note, "latest_review_id": latest["id"]}, ts=now,
+                payload={"reason_code": reason_code, "note": note, "latest_review_id": latest["id"], "total_ms": _ms_since(started)}, ts=now,
             )
             return {
                 "ok": True,
@@ -964,6 +1242,7 @@ def review_item(
     reviewer: str = "local",
     expected_revision: int | None = None,
 ) -> dict[str, Any]:
+    started = time.perf_counter()
     if decision not in ("accepted", "rejected"):
         raise AppError("INVALID_REVIEW", "decision must be accepted or rejected", {"decision": decision})
     if not isinstance(reviewer, str) or not reviewer.strip():
@@ -1026,7 +1305,8 @@ def review_item(
                 record_event(
                     conn, "accepted", item_id=item_id,
                     payload={"review_id": review_id, "revision_no": rev["revision_no"],
-                             "revision_hash": rev["content_hash"], "reviewer": reviewer},
+                             "revision_hash": rev["content_hash"], "reviewer": reviewer,
+                             "review_ms": _ms_since(started)},
                     ts=now,
                 )
             else:
@@ -1041,7 +1321,8 @@ def review_item(
                     payload={"review_id": review_id, "revision_no": rev["revision_no"],
                              "revision_hash": rev["content_hash"], "reason_code": reason_code,
                              "sub_reasons": subs, "note": note, "reviewer": reviewer,
-                             "rejection_count": rejection_count, "next_status": new_status},
+                             "rejection_count": rejection_count, "next_status": new_status,
+                             "review_ms": _ms_since(started)},
                     ts=now,
                 )
                 if new_status == "parked":
@@ -1284,3 +1565,644 @@ def statistics(project: Project) -> dict[str, Any]:
             "post_rework_accept_rate": "accepted_after_rework / items ever rejected by a human",
         },
     }
+
+
+def _record_batch_event(project: Project, event_type: str, payload: dict[str, Any]) -> None:
+    conn = project.db()
+    try:
+        with transaction(conn):
+            record_event(conn, event_type, item_id=None, claim_id=None, payload=payload)
+    finally:
+        conn.close()
+
+
+def _validate_max_bytes(max_bytes: Any) -> int:
+    if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or not (1 <= max_bytes <= MAX_BATCH_MAX_BYTES):
+        raise AppError(
+            "INVALID_ARGUMENT",
+            f"max_bytes must be an integer in [1, {MAX_BATCH_MAX_BYTES}]",
+            {"max_bytes": max_bytes},
+            fix=f"use max_bytes between 1 and {MAX_BATCH_MAX_BYTES}",
+        )
+    return max_bytes
+
+
+def _planned_image_jobs(width: int, height: int, cfg: ProjectConfig) -> list[dict[str, Any]]:
+    plan = build_scan_plan(width, height, cfg)
+    full_px = [0, 0, width, height]
+    native_full = max(width, height)
+    full_required = min(native_full, cfg.view_default_max_side)
+    full_tile = next((t for t in plan.tiles if list(t.px_region) == full_px), None)
+    if full_tile is not None:
+        full_required = max(full_required, min(plan.preset.return_long_side, native_full))
+    default_full = min(cfg.view_default_max_side, native_full)
+    full_max_side: int | None
+    if full_required <= default_full:
+        full_max_side = None
+    else:
+        full_max_side = min(cfg.view_max_side, max(cfg.view_min_side, full_required))
+    jobs: list[dict[str, Any]] = [{
+        "purpose": "full",
+        "tile_index": None,
+        "region": [0.0, 0.0, 1.0, 1.0],
+        "px_region": full_px,
+        "max_side": full_max_side,
+        "render_side": full_max_side if full_max_side is not None else default_full,
+        "grid": False,
+    }]
+    for t in plan.tiles:
+        if list(t.px_region) == full_px:
+            continue
+        native_tile = max(t.px_region[2] - t.px_region[0], t.px_region[3] - t.px_region[1])
+        tile_max = min(plan.preset.return_long_side, native_tile)
+        request_max: int | None = tile_max if tile_max >= cfg.view_min_side else None
+        jobs.append({
+            "purpose": "tile",
+            "tile_index": t.index,
+            "region": list(t.region),
+            "px_region": list(t.px_region),
+            "max_side": request_max,
+            "render_side": request_max if request_max is not None else min(cfg.view_default_max_side, native_tile),
+            "grid": False,
+        })
+    return jobs
+
+
+def _pending_descriptor(job: dict[str, Any], reason: str) -> dict[str, Any]:
+    return {
+        "purpose": job["purpose"],
+        "tile_index": job["tile_index"],
+        "region": job["region"],
+        "px_region": job["px_region"],
+        "max_side": job["max_side"],
+        "reason": reason,
+    }
+
+
+def _batch_error(
+    index: int, item_id: Any, claim_id: Any, error: dict[str, Any], image_index: int | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "ok": False, "index": index, "image_index": image_index,
+        "item_id": item_id, "claim_id": claim_id, "error": error,
+    }
+    if extra:
+        out.update(extra)
+    return out
+
+
+def _budget_error(
+    index: int, item_id: Any, claim_id: Any, image_bytes: int | None, bytes_used: int, max_bytes: int,
+) -> dict[str, Any]:
+    return _batch_error(
+        index, item_id, claim_id,
+        {
+            "code": "BUDGET_EXCEEDED",
+            "message": "image exceeds the remaining batch byte budget; this view was not recorded as coverage",
+            "fix": "拆成更小的批量、减少区域数量或提高 max_bytes 后重发",
+            "details": {"image_bytes": image_bytes, "bytes_used": bytes_used, "max_bytes": max_bytes},
+        },
+        extra={"budget_limited": True},
+    )
+
+
+def _member_id(req: Any, key: str) -> Any:
+    return req.get(key) if isinstance(req, dict) else None
+
+
+def get_annotation_batch(
+    project: Project,
+    strategy: str = "auto",
+    limit: int = 1,
+    lease_seconds: int | None = None,
+    max_images: int = DEFAULT_BATCH_MAX_IMAGES,
+    max_bytes: int = DEFAULT_BATCH_MAX_BYTES,
+    actor: str | None = None,
+    model: str | None = None,
+    run_id: str | None = None,
+) -> tuple[dict[str, Any], list[bytes]]:
+    """短事务认领后在事务外有界并行渲染；只把真正返回的图片写成 view 覆盖证据。"""
+    started = time.perf_counter()
+    cfg = project.config
+    lease = _validate_claim_args(strategy, limit, lease_seconds, cfg.lease_seconds)
+    _int_in_range(max_images, "max_images", 1, MAX_BATCH_MAX_IMAGES)
+    _validate_max_bytes(max_bytes)
+    batch_id = uuid4().hex
+    conn = project.db()
+    try:
+        with transaction(conn):
+            now = _now()
+            _expire_leases(conn, now)
+            candidates = _select_claimable(conn, strategy, limit)
+            chosen: list[tuple[str, sqlite3.Row]] = []
+            planned_images = 0
+            for task_type, item in candidates:
+                count = len(_planned_image_jobs(item["width"], item["height"], cfg))
+                if chosen and planned_images + count > max_images:
+                    break
+                chosen.append((task_type, item))
+                planned_images += count
+                if planned_images >= max_images:
+                    break
+            rel_paths = {item["item_id"]: project.image_path(item["rel_path"]) for _task, item in chosen}
+            claims = _create_claims(conn, project, chosen, lease, actor, model, run_id, now, batch_id=batch_id)
+            queue = _status_counts(conn)
+        if not claims:
+            payload = {
+                "ok": True,
+                "batch_id": batch_id,
+                "strategy": strategy,
+                "claimed": 0,
+                "items": [],
+                "images": [],
+                "budget": {
+                    "max_images": max_images, "max_bytes": max_bytes, "returned_images": 0,
+                    "returned_bytes": 0, "remaining_images": 0, "truncated": False,
+                },
+                "timing": {"total_ms": _ms_since(started), "render_ms": 0.0},
+                "queue": queue,
+                "guideline_version": cfg.guideline_version,
+                "next_step": "当前没有可认领任务。停止，或等待人工复核后再调用 get_annotation_batch。",
+            }
+            return payload, []
+
+        entries: dict[str, dict[str, Any]] = {}
+        jobs: list[dict[str, Any]] = []
+        for claim in claims:
+            item_id = claim["item_id"]
+            width, height = int(claim["width"]), int(claim["height"])
+            plan_payload = _scan_payload_fields(item_id, width, height, list(claim.get("flags") or []), cfg)
+            entry = dict(claim)
+            entry.update({
+                "scan_plan": plan_payload,
+                "images": [],
+                "pending_images": [],
+                "coverage": None,
+                "error": None,
+                "image_budget_complete": True,
+            })
+            entries[item_id] = entry
+            for job in _planned_image_jobs(width, height, cfg):
+                jobs.append({"item_id": item_id, "claim_id": claim["claim_id"], **job})
+
+        images_meta: list[dict[str, Any]] = []
+        image_bytes_list: list[bytes] = []
+        bytes_used = 0
+        render_ms_total = 0.0
+        pending_count = 0
+        budget_stopped = False
+        failed_items: set[str] = set()
+
+        def add_pending(job: dict[str, Any], reason: str) -> None:
+            nonlocal pending_count
+            entries[job["item_id"]]["pending_images"].append(_pending_descriptor(job, reason))
+            pending_count += 1
+
+        pos = 0
+        while pos < len(jobs):
+            chunk = jobs[pos:pos + _BATCH_RENDER_WORKERS]
+            pos += len(chunk)
+            if budget_stopped:
+                for job in chunk:
+                    add_pending(job, "byte_budget")
+                continue
+            runnable: list[dict[str, Any]] = []
+            for job in chunk:
+                if job["item_id"] in failed_items:
+                    add_pending(job, "claim_error")
+                elif len(images_meta) + len(runnable) >= max_images:
+                    add_pending(job, "image_count_budget")
+                else:
+                    runnable.append(job)
+            if not runnable:
+                continue
+            with ThreadPoolExecutor(max_workers=min(_BATCH_RENDER_WORKERS, len(runnable))) as pool:
+                futures = [
+                    pool.submit(
+                        _render_view_file, rel_paths[job["item_id"]], job["px_region"], job["render_side"], job["grid"]
+                    )
+                    for job in runnable
+                ]
+                rendered_chunk = []
+                for job, future in zip(runnable, futures):
+                    try:
+                        rendered, render_ms = future.result()
+                        rendered_chunk.append((job, rendered, render_ms))
+                    except Exception as exc:  # noqa: BLE001 - isolate rendering failure to this image
+                        entries[job["item_id"]]["error"] = {
+                            "code": "INTERNAL", "message": f"render failed: {type(exc).__name__}: {exc}",
+                            "fix": "重试或检查原图是否可读", "details": {},
+                        }
+                        failed_items.add(job["item_id"])
+                        add_pending(job, "render_error")
+            for job, rendered, render_ms in rendered_chunk:
+                render_ms_total += render_ms
+                if budget_stopped:
+                    add_pending(job, "byte_budget")
+                    continue
+                size = len(rendered.data)
+                if bytes_used + size > max_bytes:
+                    add_pending(job, "byte_budget")
+                    budget_stopped = True
+                    continue
+                entry = entries[job["item_id"]]
+                width, height = int(entry["width"]), int(entry["height"])
+                plan = {
+                    "region_norm": job["region"], "px_box": job["px_region"], "side": job["render_side"],
+                    "requested_max_side": job["max_side"], "grid": job["grid"],
+                    "is_full": job["purpose"] == "full", "width": width, "height": height,
+                }
+                try:
+                    view_payload = _insert_view(conn, project, job["item_id"], job["claim_id"], plan, rendered, render_ms, started)
+                except AppError as exc:
+                    entry["error"] = exc.to_dict()["error"]
+                    failed_items.add(job["item_id"])
+                    add_pending(job, "claim_error")
+                    continue
+                image_index = len(images_meta)
+                entry["images"].append(image_index)
+                entry["coverage"] = view_payload["coverage"]
+                images_meta.append({
+                    "image_index": image_index,
+                    "item_id": job["item_id"],
+                    "claim_id": job["claim_id"],
+                    "view_id": view_payload["view_id"],
+                    "purpose": job["purpose"],
+                    "tile_index": job["tile_index"],
+                    "region": view_payload["region"],
+                    "region_px": view_payload["region_px"],
+                    "out_width": view_payload["out_width"],
+                    "out_height": view_payload["out_height"],
+                    "max_side": view_payload["max_side"],
+                    "image_bytes": view_payload["image_bytes"],
+                })
+                image_bytes_list.append(rendered.data)
+                bytes_used += size
+
+        items_out = []
+        for claim in claims:
+            entry = entries[claim["item_id"]]
+            entry["image_budget_complete"] = entry["error"] is None and not entry["pending_images"]
+            # 只保留紧凑的覆盖摘要，避免把大对象重复放进批量清单。
+            cov = entry.get("coverage")
+            entry["coverage_complete"] = bool(cov["coverage_complete"]) if cov else False
+            entry["low_resolution_views"] = cov["low_resolution_views"] if cov else []
+            items_out.append(entry)
+
+        total_ms = _ms_since(started)
+        payload = {
+            "ok": True,
+            "batch_id": batch_id,
+            "strategy": strategy,
+            "claimed": len(items_out),
+            "items": items_out,
+            "images": images_meta,
+            "budget": {
+                "max_images": max_images,
+                "max_bytes": max_bytes,
+                "returned_images": len(images_meta),
+                "returned_bytes": bytes_used,
+                "remaining_images": pending_count,
+                "truncated": pending_count > 0,
+            },
+            "timing": {"total_ms": total_ms, "render_ms": round(render_ms_total, 3)},
+            "queue": queue,
+            "guideline_version": cfg.guideline_version,
+            "guide": (
+                "返回的图片内容块按 images[].image_index 从 0 起顺序排列，紧随其后的文本是本清单。"
+                "pending_images 未计入覆盖；用 view_regions_batch 按 item_id/claim_id/region/max_side 补取，"
+                "再 preview_batch 做最终检查，最后 submit_batch 提交。"
+            ),
+            "next_step": (
+                "逐项查看返回图片并记录候选；对 pending_images 用 view_regions_batch 补图；"
+                "全部看完后调用 preview_batch（最终检查，不必为读取 min_region 提前预览）；can_submit 为真后 submit_batch。"
+            ),
+        }
+        _record_batch_event(project, "batch_claimed", {
+            "batch_id": batch_id, "strategy": strategy, "item_ids": [e["item_id"] for e in items_out],
+            "claim_ids": [e["claim_id"] for e in items_out], "returned_images": len(images_meta),
+            "returned_bytes": bytes_used, "pending_images": pending_count, "max_images": max_images,
+            "max_bytes": max_bytes, "total_ms": total_ms, "render_ms": round(render_ms_total, 3),
+        })
+        return payload, image_bytes_list
+    finally:
+        conn.close()
+
+
+def view_regions_batch(
+    project: Project,
+    requests: Sequence[Mapping[str, Any]],
+    max_bytes: int = DEFAULT_BATCH_MAX_BYTES,
+) -> tuple[dict[str, Any], list[bytes]]:
+    started = time.perf_counter()
+    if not isinstance(requests, (list, tuple)) or not (1 <= len(requests) <= BATCH_VIEW_MAX_REQUESTS):
+        raise AppError(
+            "INVALID_ARGUMENT",
+            f"requests must be a list of 1-{BATCH_VIEW_MAX_REQUESTS} items",
+            {"count": len(requests) if isinstance(requests, (list, tuple)) else None},
+        )
+    _validate_max_bytes(max_bytes)
+    _check_request_bytes(requests)
+    cfg = project.config
+    batch_id = uuid4().hex
+    conn = project.db()
+    results: list[dict[str, Any] | None] = [None] * len(requests)
+    prepared: list[dict[str, Any]] = []
+    images_meta: list[dict[str, Any]] = []
+    image_bytes_list: list[bytes] = []
+    bytes_used = 0
+    render_ms_total = 0.0
+    try:
+        for idx, req in enumerate(requests):
+            item_id = _member_id(req, "item_id")
+            claim_id = _member_id(req, "claim_id")
+            try:
+                if not isinstance(req, dict):
+                    raise AppError("INVALID_ARGUMENT", "each request must be an object", {"request_index": idx})
+                unknown = set(req) - {"item_id", "claim_id", "region", "max_side", "grid"}
+                if unknown:
+                    raise AppError("INVALID_ARGUMENT", "unknown request field(s)", {"request_index": idx, "unknown": sorted(unknown)})
+                if not isinstance(item_id, str) or not item_id or not isinstance(claim_id, str) or not claim_id:
+                    raise AppError("INVALID_ARGUMENT", "item_id and claim_id are required strings", {"request_index": idx})
+                grid = req.get("grid", False)
+                if not isinstance(grid, bool):
+                    raise AppError("INVALID_ARGUMENT", "grid must be a boolean", {"request_index": idx, "grid": grid})
+                item = _item_or_404(conn, item_id)
+                _require_claim(conn, item_id, claim_id, _now())
+                plan = _view_plan(project, item, req.get("region"), req.get("max_side"), grid)
+                prepared.append({
+                    "ok": True, "index": idx, "item_id": item_id, "claim_id": claim_id,
+                    "plan": plan, "path": project.image_path(item["rel_path"]),
+                })
+            except AppError as exc:
+                results[idx] = _batch_error(idx, item_id, claim_id, exc.to_dict()["error"])
+
+        jobs = [p for p in prepared if p["ok"]]
+        stopped = False
+        pos = 0
+        while pos < len(jobs):
+            chunk = jobs[pos:pos + _BATCH_RENDER_WORKERS]
+            pos += len(chunk)
+            if stopped:
+                for p in chunk:
+                    results[p["index"]] = _budget_error(p["index"], p["item_id"], p["claim_id"], None, bytes_used, max_bytes)
+                continue
+            with ThreadPoolExecutor(max_workers=min(_BATCH_RENDER_WORKERS, len(chunk))) as pool:
+                futures = [
+                    pool.submit(_render_view_file, p["path"], p["plan"]["px_box"], p["plan"]["side"], p["plan"]["grid"])
+                    for p in chunk
+                ]
+                rendered_chunk: list[tuple[dict[str, Any], Any, float] | tuple[dict[str, Any], None, float]] = []
+                for p, future in zip(chunk, futures):
+                    try:
+                        rendered, render_ms = future.result()
+                        rendered_chunk.append((p, rendered, render_ms))
+                    except Exception as exc:  # noqa: BLE001 - isolate per-request rendering failure
+                        results[p["index"]] = _batch_error(p["index"], p["item_id"], p["claim_id"], {
+                            "code": "INTERNAL", "message": f"render failed: {type(exc).__name__}: {exc}",
+                            "fix": "重试或检查原图是否可读", "details": {},
+                        })
+                        rendered_chunk.append((p, None, 0.0))
+            for p, rendered, render_ms in rendered_chunk:
+                if rendered is None:
+                    continue
+                render_ms_total += render_ms
+                if stopped:
+                    results[p["index"]] = _budget_error(p["index"], p["item_id"], p["claim_id"], len(rendered.data), bytes_used, max_bytes)
+                    continue
+                size = len(rendered.data)
+                if bytes_used + size > max_bytes:
+                    stopped = True
+                    results[p["index"]] = _budget_error(p["index"], p["item_id"], p["claim_id"], size, bytes_used, max_bytes)
+                    continue
+                try:
+                    view_payload = _insert_view(conn, project, p["item_id"], p["claim_id"], p["plan"], rendered, render_ms, started)
+                except AppError as exc:
+                    results[p["index"]] = _batch_error(p["index"], p["item_id"], p["claim_id"], exc.to_dict()["error"])
+                    continue
+                image_index = len(image_bytes_list)
+                view_payload["index"] = p["index"]
+                view_payload["image_index"] = image_index
+                results[p["index"]] = view_payload
+                image_bytes_list.append(rendered.data)
+                bytes_used += size
+                images_meta.append({
+                    "image_index": image_index,
+                    "request_index": p["index"],
+                    "item_id": p["item_id"],
+                    "claim_id": p["claim_id"],
+                    "view_id": view_payload["view_id"],
+                    "region": view_payload["region"],
+                    "region_px": view_payload["region_px"],
+                    "out_width": view_payload["out_width"],
+                    "out_height": view_payload["out_height"],
+                    "max_side": view_payload["max_side"],
+                    "image_bytes": size,
+                })
+    finally:
+        conn.close()
+
+    for i, item in enumerate(results):
+        if item is None:
+            results[i] = _batch_error(i, _member_id(requests[i], "item_id"), _member_id(requests[i], "claim_id"), {
+                "code": "INTERNAL", "message": "request was not processed", "fix": "重试该请求", "details": {},
+            })
+    succeeded = sum(1 for r in results if r and r.get("ok"))
+    budget_limited = sum(1 for r in results if r and r.get("budget_limited"))
+    total_ms = _ms_since(started)
+    payload = {
+        "ok": True,
+        "batch_id": batch_id,
+        "results": results,
+        "images": images_meta,
+        "succeeded": succeeded,
+        "failed": len(results) - succeeded,
+        "budget": {
+            "max_bytes": max_bytes, "returned_images": len(images_meta), "returned_bytes": bytes_used,
+            "remaining_requests": budget_limited, "truncated": budget_limited > 0,
+        },
+        "timing": {"total_ms": total_ms, "render_ms": round(render_ms_total, 3)},
+        "guide": (
+            "images[].image_index 对应紧随本清单前的图片内容块顺序；失败项保留 error.code/fix。"
+            "超过字节预算的请求不渲染、不记录覆盖，缩小批次或提高 max_bytes 后重发。"
+        ),
+    }
+    _record_batch_event(project, "batch_viewed", {
+        "batch_id": batch_id, "requested": len(requests), "succeeded": succeeded,
+        "returned_images": len(images_meta), "returned_bytes": bytes_used,
+        "budget_limited": budget_limited, "max_bytes": max_bytes,
+        "total_ms": total_ms, "render_ms": round(render_ms_total, 3),
+    })
+    return payload, image_bytes_list
+
+
+def preview_batch(
+    project: Project,
+    requests: Sequence[Mapping[str, Any]],
+    include_image: bool = True,
+    max_bytes: int = DEFAULT_BATCH_MAX_BYTES,
+) -> tuple[dict[str, Any], list[bytes]]:
+    started = time.perf_counter()
+    if not isinstance(requests, (list, tuple)) or not (1 <= len(requests) <= BATCH_PREVIEW_MAX_REQUESTS):
+        raise AppError(
+            "INVALID_ARGUMENT",
+            f"requests must be a list of 1-{BATCH_PREVIEW_MAX_REQUESTS} items",
+            {"count": len(requests) if isinstance(requests, (list, tuple)) else None},
+        )
+    if not isinstance(include_image, bool):
+        raise AppError("INVALID_ARGUMENT", "include_image must be a boolean", {"include_image": include_image})
+    _validate_max_bytes(max_bytes)
+    _check_request_bytes(requests)
+    batch_id = uuid4().hex
+    results: list[dict[str, Any]] = []
+    images_meta: list[dict[str, Any]] = []
+    image_bytes_list: list[bytes] = []
+    bytes_used = 0
+    omitted_for_budget = 0
+    for idx, req in enumerate(requests):
+        item_id = _member_id(req, "item_id")
+        claim_id = _member_id(req, "claim_id")
+        try:
+            if not isinstance(req, dict):
+                raise AppError("INVALID_ARGUMENT", "each request must be an object", {"request_index": idx})
+            unknown = set(req) - {"item_id", "claim_id", "objects", "include_image"}
+            if unknown:
+                raise AppError("INVALID_ARGUMENT", "unknown request field(s)", {"request_index": idx, "unknown": sorted(unknown)})
+            if not isinstance(item_id, str) or not item_id or not isinstance(claim_id, str) or not claim_id:
+                raise AppError("INVALID_ARGUMENT", "item_id and claim_id are required strings", {"request_index": idx})
+            objects = req.get("objects")
+            if objects is not None and not isinstance(objects, list):
+                raise AppError("OBJECT_INVALID", "objects must be a list of armor objects", {"request_index": idx})
+            want_image = req.get("include_image", include_image)
+            if not isinstance(want_image, bool):
+                raise AppError("INVALID_ARGUMENT", "include_image must be a boolean", {"request_index": idx})
+            payload, data = preview_annotation(project, item_id, claim_id, objects, include_image=want_image)
+        except AppError as exc:
+            results.append(_batch_error(idx, item_id, claim_id, exc.to_dict()["error"]))
+            continue
+        except Exception as exc:  # noqa: BLE001 - isolate per-item preview failure
+            results.append(_batch_error(idx, item_id, claim_id, {
+                "code": "INTERNAL", "message": f"unexpected preview failure: {type(exc).__name__}: {exc}",
+                "fix": "重试或改为逐条 preview_annotation", "details": {},
+            }))
+            continue
+        payload = dict(payload)
+        payload["index"] = idx
+        if data is None:
+            payload["image_index"] = None
+            results.append(payload)
+            continue
+        size = len(data)
+        if bytes_used + size <= max_bytes:
+            image_index = len(image_bytes_list)
+            payload["image_index"] = image_index
+            image_bytes_list.append(data)
+            bytes_used += size
+            images_meta.append({
+                "image_index": image_index,
+                "request_index": idx,
+                "item_id": item_id,
+                "claim_id": claim_id,
+                "out_width": payload.get("out_width"),
+                "out_height": payload.get("out_height"),
+                "image_bytes": size,
+            })
+        else:
+            omitted_for_budget += 1
+            payload["image_index"] = None
+            payload["image_included"] = False
+            payload["rendered_image_bytes"] = size
+            payload["image_bytes"] = 0
+            payload["image_omitted_reason"] = "byte_budget"
+        results.append(payload)
+
+    succeeded = sum(1 for r in results if r.get("ok"))
+    total_ms = _ms_since(started)
+    payload = {
+        "ok": True,
+        "batch_id": batch_id,
+        "results": results,
+        "images": images_meta,
+        "succeeded": succeeded,
+        "failed": len(results) - succeeded,
+        "budget": {
+            "max_bytes": max_bytes, "returned_images": len(images_meta), "returned_bytes": bytes_used,
+            "images_omitted_for_budget": omitted_for_budget, "truncated": omitted_for_budget > 0,
+        },
+        "timing": {"total_ms": total_ms},
+        "guide": (
+            "images[].image_index 对应紧随本清单前的图片内容块顺序。预览已记录 objects_digest（即使图片因预算未返回或 include_image=false），"
+            "提交对象必须与最近一次成功预览摘要一致；改动任何字段后重新预览。"
+        ),
+    }
+    _record_batch_event(project, "batch_previewed", {
+        "batch_id": batch_id, "requested": len(requests), "succeeded": succeeded,
+        "include_image": include_image, "returned_images": len(images_meta), "returned_bytes": bytes_used,
+        "images_omitted_for_budget": omitted_for_budget, "max_bytes": max_bytes, "total_ms": total_ms,
+    })
+    return payload, image_bytes_list
+
+
+def submit_batch(project: Project, requests: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    started = time.perf_counter()
+    if not isinstance(requests, (list, tuple)) or not (1 <= len(requests) <= BATCH_SUBMIT_MAX_REQUESTS):
+        raise AppError(
+            "INVALID_ARGUMENT",
+            f"requests must be a list of 1-{BATCH_SUBMIT_MAX_REQUESTS} items",
+            {"count": len(requests) if isinstance(requests, (list, tuple)) else None},
+        )
+    _check_request_bytes(requests)
+    batch_id = uuid4().hex
+    results: list[dict[str, Any]] = []
+    for idx, req in enumerate(requests):
+        item_id = _member_id(req, "item_id")
+        claim_id = _member_id(req, "claim_id")
+        submission_id = _member_id(req, "submission_id")
+        try:
+            if not isinstance(req, dict):
+                raise AppError("INVALID_ARGUMENT", "each request must be an object", {"request_index": idx})
+            unknown = set(req) - {"item_id", "claim_id", "expected_revision", "submission_id", "objects", "notes"}
+            if unknown:
+                raise AppError("INVALID_ARGUMENT", "unknown request field(s)", {"request_index": idx, "unknown": sorted(unknown)})
+            if not isinstance(item_id, str) or not item_id or not isinstance(claim_id, str) or not claim_id:
+                raise AppError("INVALID_ARGUMENT", "item_id and claim_id are required strings", {"request_index": idx})
+            objects = req.get("objects")
+            if objects is not None and not isinstance(objects, list):
+                raise AppError("OBJECT_INVALID", "objects must be a list of armor objects", {"request_index": idx})
+            response = submit_annotation(
+                project, item_id, claim_id, req.get("expected_revision"), req.get("submission_id"),
+                objects, notes=req.get("notes"),
+            )
+            out = dict(response)
+            out["index"] = idx
+            results.append(out)
+        except AppError as exc:
+            results.append(_batch_error(
+                idx, item_id, claim_id, exc.to_dict()["error"], extra={"submission_id": submission_id},
+            ))
+        except Exception as exc:  # noqa: BLE001 - isolate per-item submit failure
+            results.append(_batch_error(idx, item_id, claim_id, {
+                "code": "INTERNAL", "message": f"unexpected submit failure: {type(exc).__name__}: {exc}",
+                "fix": "重试或改为逐条 submit_annotation", "details": {},
+            }, extra={"submission_id": submission_id}))
+    succeeded = sum(1 for r in results if r.get("ok"))
+    total_ms = _ms_since(started)
+    payload = {
+        "ok": True,
+        "batch_id": batch_id,
+        "results": results,
+        "succeeded": succeeded,
+        "failed": len(results) - succeeded,
+        "timing": {"total_ms": total_ms},
+        "guide": (
+            "逐项隔离失败；相同 submission_id 与相同请求内容重放返回首次成功响应，不会产生重复修订；"
+            "内容变化则必须重新 preview_batch 并换用新的 submission_id。"
+        ),
+    }
+    _record_batch_event(project, "batch_submitted", {
+        "batch_id": batch_id, "requested": len(requests), "succeeded": succeeded,
+        "failed": len(results) - succeeded, "submission_ids": [_member_id(r, "submission_id") for r in requests],
+        "total_ms": total_ms,
+    })
+    return payload

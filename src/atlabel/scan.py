@@ -57,7 +57,7 @@ def select_preset(width: int, height: int, scan: ScanSettings) -> ScanPreset:
         if long_side >= scan.highres_4k_long_side:
             return ScanPreset(
                 name="highres_4k", tile_long_side=scan.highres_4k_tile_long_side,
-                overlap=scan.highres_overlap, return_long_side=scan.highres_return_long_side,
+                overlap=scan.highres_overlap, return_long_side=scan.highres_4k_return_long_side,
             )
         return ScanPreset(
             name="highres", tile_long_side=scan.highres_tile_long_side,

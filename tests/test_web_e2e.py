@@ -333,7 +333,7 @@ def test_queue_filters_counts_warnings_and_empty_target(project, tmp_path, brows
         wait_item_list(page, [item_warn])
         only = page.locator("#item-list .item").first
         assert only.get_attribute("data-item-id") == item_warn
-        assert "告警 1" in only.inner_text()
+        assert "告警 2" in only.inner_text()
         wait_detail(page, item_warn)
         wait_image_for(page, item_warn, 400, 300)
         assert page.locator("#warnings-block").is_visible()

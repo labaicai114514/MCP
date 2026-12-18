@@ -141,7 +141,7 @@ def test_view_image_coverage_evidence_grid_and_validation(project, tmp_path):
 
     plan = workflow.get_scan_plan(project, item_id)
     assert plan["ok"] is True and plan["tile_count"] == 4
-    assert plan["preset"]["name"] == "standard" and plan["preset"]["return_long_side"] == 1280
+    assert plan["preset"]["name"] == "standard" and plan["preset"]["return_long_side"] == 800
     assert [t["px_region"] for t in plan["tiles"]] == [[0, 0, 800, 800], [480, 0, 1280, 800], [0, 224, 800, 1024], [480, 224, 1280, 1024]]
     with pytest.raises(AppError) as nf:
         workflow.get_scan_plan(project, "nope")
@@ -178,7 +178,7 @@ def test_view_image_coverage_evidence_grid_and_validation(project, tmp_path):
         assert payload["is_full"] is False
         assert payload["coverage"]["tiles_missing"] == [t["index"] for t in plan["tiles"][idx + 1:]]
         if idx == 0:
-            assert (payload["out_width"], payload["out_height"]) == (1280, 1280)
+            assert (payload["out_width"], payload["out_height"]) == (800, 800)
             assert payload["coverage"]["coverage_complete"] is False
             tile0_bytes = data
     assert payload["coverage"]["coverage_complete"] is True
@@ -224,7 +224,8 @@ def test_small_image_full_view_counts_as_its_only_tile_and_zoom_region_maps(proj
     payload, _ = workflow.view_image(project, small_id, claims[small_id])
     assert payload["is_full"] is True
     assert payload["coverage"]["coverage_complete"] is True
-    assert payload["out_width"] == 1280 and payload["out_height"] == 960
+    assert payload["out_width"] == 640 and payload["out_height"] == 480
+    assert payload["max_side"] == 640 and payload["requested_max_side"] is None
 
     zoom, _ = workflow.view_image(project, large_id, claims[large_id], region=[0.25, 0.25, 0.5, 0.5], max_side=1600)
     assert zoom["region_px"] == [320, 256, 640, 512]

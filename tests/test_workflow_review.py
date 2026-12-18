@@ -147,7 +147,7 @@ def test_list_filters_priority_and_statistics(project, tmp_path):
     assert only_empty["item_id"] == i3 and only_empty["object_count"] == 0 and only_empty["notes"] == "maybe empty"
     warned = workflow.list_items(project, status="pending_review", has_warnings=True)
     assert warned["total"] == 1 and warned["items"][0]["item_id"] == i1
-    assert warned["items"][0]["warnings_count"] == 1
+    assert warned["items"][0]["warnings_count"] == 2
     quiet = workflow.list_items(project, status="pending_review", has_warnings=False)
     assert quiet["total"] == 1 and quiet["items"][0]["item_id"] == i3
     assert workflow.list_items(project, status="pending_review", source="beta")["total"] == 0

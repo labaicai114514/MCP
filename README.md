@@ -1,6 +1,6 @@
 # atlabel — 装甲板 Agent 自动标注服务（armor-ulm 18 列约定）
 
-atlabel 把原始图片制作为可训练的装甲板标注数据集：单进程 FastAPI 守护进程持有 SQLite（WAL）与本地文件；视觉 LLM agent 通过 MCP server 的固定 8 个工具看图、预览、提交；人工在只读网页上判断“可用/不可用”，被驳回的图片回到 agent 二次审查；最后导出 armor-ulm 可直接加载的数据集。
+atlabel 把原始图片制作为可训练的装甲板标注数据集：单进程 FastAPI 守护进程持有 SQLite（WAL）与本地文件；视觉 LLM agent 通过 MCP server 的固定 12 个工具（8 个单张 + 4 个批量）看图、预览、提交；人工在只读网页上判断“可用/不可用”，被驳回的图片回到 agent 二次审查；最后导出 armor-ulm 可直接加载的数据集。
 
 ## 边界
 
@@ -8,8 +8,9 @@ atlabel 把原始图片制作为可训练的装甲板标注数据集：单进程
 - 服务端不运行任何模型（不加载检测模型、不调用 LLM），不训练；不改原图（仅 EXIF 转正与必要的格式转换，正向 RGB JPEG 原样保存字节）；不读旧标签。
 - 服务端拒绝越界标注：未看完必看分块、小目标未放大、未预览或预览后改动对象、几何非法、对非 IMAGE_UNUSABLE 驳回的条目丢弃等都会被拒绝。
 - 角点夹紧规则：出画或不可定位的角点由 agent 夹紧到 [0,1] 图像边界并记 v=0 后再提交；服务端不会自动夹紧，越界坐标会被拒绝（OBJECT_INVALID 等字段/几何校验错误，仅容忍约 1e-6 的数值误差）。
-- agent 侧只有 8 个标注工具，没有导出、删除、接受、审核工具；导出与人工审核只能由人通过网页或 CLI 操作。
+- agent 侧只有 12 个标注工具（8 个单张工具 + get_annotation_batch / view_regions_batch / preview_batch / submit_batch），没有导出、删除、接受、审核工具；导出与人工审核只能由人通过网页或 CLI 操作。
 - 18 列标签（空格分隔，无表头）：颜色id 车辆id cx cy w h lt_x lt_y v lb_x lb_y v rb_x rb_y v rt_x rt_y v。颜色 id：0 红 / 1 蓝 / 2 灰；车辆 id：0 哨兵 / 1 一号 / 2 二号 / 3 三号 / 4 四号 / 5 前哨站 / 6 基地；角点顺序 lt→lb→rb→rt；v∈{0,1,2}；浮点 6 位小数；框由服务端取四角 AABB。
+- 对象与四点语义：一个对象 = 同一块装甲板的中央面板（1–4 号看数字，0/5/6 按结构、尺寸、安装位置）+ 左右成对灯条；四个点是左/右灯条的上/下短边中点（lt=左灯条上短边中点，lb=左灯条下，rb=右灯条下，rt=右灯条上），lt–rt、lb–rb 是横向长边，lt–lb、rt–rb 是竖向短边。不要把不同装甲板的灯条连成一个对象。
 
 ## 环境
 
@@ -88,13 +89,13 @@ atlabel 把原始图片制作为可训练的装甲板标注数据集：单进程
 | export <project_dir> [--include-empty] [--export-id ID] | 导出人工已接受且非空（除非 --include-empty）的条目；导出前自动独立校验 |
 | validate-export <export_dir> [--allow-empty] | 独立重读校验导出目录（不复用契约的格式化/解析/几何函数）；不通过退出码为 1 |
 
-默认参数（可在 project.yaml 调整）：view_default_max_side=1280、view_max_side=1600、view_min_side=256、lease_seconds=1800、max_tiles=48、val_ratio=0.1、rework_limit=2、small_object_px=48、small_object_min_view_px=160、small_object_margin=0.15。
+默认参数（可在 project.yaml 调整）：view_default_max_side=1280、view_max_side=1600、view_min_side=256、lease_seconds=1800、max_tiles=48、val_ratio=0.1、rework_limit=2、small_object_px=48、small_object_min_view_px=160、small_object_margin=0.15；角点校验 corner_order_min_vector_px=4.0、corner_order_axis_min_cos=0.7、edge_pairing_suspect_ratio=0.75；扫描返回长边上限 standard=800、highres=1024、highres_4k=1280、ultra=1280、fine=1600。view_image 省略 max_side 时取 min(view_default_max_side, 请求区域原生长边) 不做无信息上采样；preview 输出长边封顶为 min(view_default_max_side, 原图长边) 且支持 include_image=false。清晰度覆盖阈值：全图 = min(原图长边, view_default_max_side)，分块 = min(preset.return_long_side, 该分块原生长边)；低清视图保留审计但不计入覆盖，并在 coverage/evidence 的 low_resolution_views 返回 retry_max_side。
 
 `config set` / `save_config` 会按当前生效配置重新渲染 `guideline.md` 并同步更新数据库中存储的规范文本，因此标注规范（视图上限、放大阈值、返工轮数等）始终与配置一致。`contract_version` 与 `guideline_version` 固化到代码常量，不能通过配置修改；手工改 `project.yaml` 中的版本会被 `CONFIG_INVALID` 拒绝。
 
 ## MCP 接入
 
-服务端固定暴露 8 个工具：project_status、claim_items、get_item、scan_plan、view_image、preview_annotation、submit_annotation、confirm_discard；3 个资源：atlabel://guideline、atlabel://schema、atlabel://project；2 个提示：annotate-next、reannotate-rejected。业务错误以文本 JSON 返回（ok:false，error.code/message/fix/details），不是 MCP 协议错误。
+服务端固定暴露 12 个工具：单张工具 project_status、claim_items、get_item、scan_plan、view_image、preview_annotation、submit_annotation、confirm_discard，以及批量工具 get_annotation_batch、view_regions_batch、preview_batch、submit_batch；3 个资源：atlabel://guideline、atlabel://schema、atlabel://project；2 个提示：annotate-next、reannotate-rejected。业务错误以文本 JSON 返回（ok:false，error.code/message/fix/details），不是 MCP 协议错误。批量上限：单次认领 1–4 条、max_images 默认 16（上限 64）、max_bytes 默认 6,000,000（上限 64,000,000）、view_regions_batch 1–12 项、preview_batch/submit_batch 1–8 项；逐项隔离失败，未返回的 pending/超预算图片不记录覆盖。HTTP REST 对应 /api/batches/claim、/api/batches/views、/api/batches/previews、/api/batches/submits。
 
 方式 A：Streamable HTTP（守护进程内置，推荐）
 
@@ -161,6 +162,9 @@ agent 的完整操作规范、二次审查流程与错误恢复见 harness/playb
 
     # 端到端验收（20 张多分辨率图：MCP 标注 -> 人工接受 -> 导出 -> 独立校验）
     .\.venv\Scripts\python.exe -m pytest tests/test_end_to_end.py -q
+
+    # 固定基准集协议对比脚本（single vs batch；只输出实测耗时/字节等，不伪造 Token 或收益）
+    .\.venv\Scripts\python.exe scripts\benchmark_baseline.py --help
 
 ## 上游兼容性验证（可选，由人工在 armor-ulm 环境执行）
 

@@ -8,7 +8,17 @@ from typing import Any, Mapping, Sequence
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 CONTRACT_VERSION = "armor-ulm-18col@9559111"
-GUIDELINE_VERSION = "2026-12-17.1"
+GUIDELINE_VERSION = "2026-12-18.1"
+
+DEFAULT_CORNER_MIN_VECTOR_PX = 4.0
+DEFAULT_CORNER_AXIS_MIN_COS = 0.7
+DEFAULT_EDGE_PAIRING_SUSPECT_RATIO = 0.75
+
+# 像素空间容差：拍照/局部视图归一化到 6 位小数后仍能识别为同一几何
+_DISTINCT_EPS_PX = 0.05
+_EXACT_GEOMETRY_TOL_PX = 0.05
+_APPROX_IOU_MIN = 0.90
+_APPROX_CORNER_DIST_RATIO = 0.10
 
 COLOR_NAMES = {0: "red", 1: "blue", 2: "gray"}
 COLOR_NAMES_ZH = {0: "红", 1: "蓝", 2: "灰"}
@@ -124,29 +134,127 @@ def resolve_objects(
     return resolved
 
 
-def _dist(a: Corner, b: Corner) -> float:
-    return math.hypot(b.x - a.x, b.y - a.y)
+def _dist(a: Corner, b: Corner, width: int, height: int) -> float:
+    """像素空间欧氏距离；width/height 为原图尺寸。"""
+    return math.hypot((b.x - a.x) * width, (b.y - a.y) * height)
+
+
+def _pixel_dist(a: tuple[float, float], b: tuple[float, float]) -> float:
+    return math.hypot(b[0] - a[0], b[1] - a[1])
+
+
+def _pixel_points(obj: ResolvedObject, width: int, height: int) -> list[tuple[float, float]]:
+    return [(c.x * width, c.y * height) for c in obj.corners]
 
 
 def _cross(a: Corner, b: Corner, c: Corner) -> float:
     return (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
 
 
-def _bbox_iou(a: ResolvedObject, b: ResolvedObject) -> float:
-    ix0, iy0 = max(a.bbox[0], b.bbox[0]), max(a.bbox[1], b.bbox[1])
-    ix1, iy1 = min(a.bbox[2], b.bbox[2]), min(a.bbox[3], b.bbox[3])
-    inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
-    union = a.w * a.h + b.w * b.h - inter
+def _signed_area(points: Sequence[tuple[float, float]]) -> float:
+    return sum(points[k][0] * points[(k + 1) % len(points)][1] - points[(k + 1) % len(points)][0] * points[k][1] for k in range(len(points))) / 2.0
+
+
+def _polygon_area(points: Sequence[tuple[float, float]]) -> float:
+    return abs(_signed_area(points))
+
+
+def _ensure_ccw(points: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
+    pts = list(points)
+    return list(reversed(pts)) if _signed_area(pts) < 0 else pts
+
+
+def _line_intersection(p1: tuple[float, float], p2: tuple[float, float], p3: tuple[float, float], p4: tuple[float, float]) -> tuple[float, float]:
+    x1, y1 = p1
+    x2, y2 = p2
+    x3, y3 = p3
+    x4, y4 = p4
+    den = (x2 - x1) * (y4 - y3) - (y2 - y1) * (x4 - x3)
+    if abs(den) < 1e-12:
+        return p2
+    t = ((x3 - x1) * (y4 - y3) - (y3 - y1) * (x4 - x3)) / den
+    return (x1 + t * (x2 - x1), y1 + t * (y2 - y1))
+
+
+def _inside(p: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> bool:
+    return (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) >= -1e-9
+
+
+def _convex_intersection(subject: Sequence[tuple[float, float]], clip: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
+    clip_ccw = _ensure_ccw(clip)
+    out = list(subject)
+    for i in range(len(clip_ccw)):
+        a = clip_ccw[i]
+        b = clip_ccw[(i + 1) % len(clip_ccw)]
+        inp = out
+        out = []
+        if not inp:
+            break
+        s = inp[-1]
+        for e in inp:
+            e_in = _inside(e, a, b)
+            s_in = _inside(s, a, b)
+            if e_in:
+                if not s_in:
+                    out.append(_line_intersection(s, e, a, b))
+                out.append(e)
+            elif s_in:
+                out.append(_line_intersection(s, e, a, b))
+            s = e
+    return out
+
+
+def _polygon_iou(a: Sequence[tuple[float, float]], b: Sequence[tuple[float, float]]) -> float:
+    inter = _polygon_area(_convex_intersection(a, b))
+    union = _polygon_area(a) + _polygon_area(b) - inter
     return inter / union if union > 0 else 0.0
 
 
-def validate_geometry(objects: Sequence[ResolvedObject], width: int, height: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _corner_alignment(a: Sequence[tuple[float, float]], b: Sequence[tuple[float, float]]) -> tuple[float, float, int]:
+    """四种循环对齐的最小平均/最大角点距离；仅用于重复与冲突检测，不改写标签。"""
+    best: tuple[float, float, int] | None = None
+    for shift in range(4):
+        dists = [_pixel_dist(a[i], b[(i + shift) % 4]) for i in range(4)]
+        mean_d = sum(dists) / 4.0
+        max_d = max(dists)
+        key = (mean_d, max_d, shift)
+        if best is None or key < best:
+            best = key
+    assert best is not None
+    return best[0], best[1], best[2]
+
+
+def _short_edge(points: Sequence[tuple[float, float]]) -> float:
+    return min(_pixel_dist(points[k], points[(k + 1) % 4]) for k in range(4))
+
+
+def _bbox_iou(a: ResolvedObject, b: ResolvedObject, width: int, height: int) -> float:
+    ax0, ay0, ax1, ay1 = a.bbox[0] * width, a.bbox[1] * height, a.bbox[2] * width, a.bbox[3] * height
+    bx0, by0, bx1, by1 = b.bbox[0] * width, b.bbox[1] * height, b.bbox[2] * width, b.bbox[3] * height
+    ix0, iy0 = max(ax0, bx0), max(ay0, by0)
+    ix1, iy1 = min(ax1, bx1), min(ay1, by1)
+    inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+    union = max(0.0, ax1 - ax0) * max(0.0, ay1 - ay0) + max(0.0, bx1 - bx0) * max(0.0, by1 - by0) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def validate_geometry(
+    objects: Sequence[ResolvedObject],
+    width: int,
+    height: int,
+    *,
+    corner_min_vector_px: float = DEFAULT_CORNER_MIN_VECTOR_PX,
+    corner_axis_min_cos: float = DEFAULT_CORNER_AXIS_MIN_COS,
+    edge_pairing_suspect_ratio: float = DEFAULT_EDGE_PAIRING_SUSPECT_RATIO,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """硬错误 + 不阻止提交的告警；坐标绕向按图像坐标系（y 向下）的 lt→lb→rb→rt 为负号。"""
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
+    pixel_points = [_pixel_points(obj, width, height) for obj in objects]
     for i, obj in enumerate(objects):
         cs = obj.corners
-        if any(_dist(cs[a], cs[b]) < 1e-5 for a in range(4) for b in range(a + 1, 4)):
+        p = pixel_points[i]
+        if any(_pixel_dist(p[a], p[b]) < _DISTINCT_EPS_PX for a in range(4) for b in range(a + 1, 4)):
             errors.append({"code": "GEOMETRY_INVALID", "message": "corners must be distinct", "object_index": i})
         crosses = [_cross(cs[k], cs[(k + 1) % 4], cs[(k + 2) % 4]) for k in range(4)]
         if all(c < -1e-9 for c in crosses):
@@ -155,7 +263,7 @@ def validate_geometry(objects: Sequence[ResolvedObject], width: int, height: int
             errors.append({"code": "GEOMETRY_INVALID", "message": "corner order must be lt -> lb -> rb -> rt (reversed winding)", "object_index": i})
         else:
             errors.append({"code": "GEOMETRY_INVALID", "message": "corners must form a strict convex quadrilateral in lt->lb->rb->rt order", "object_index": i})
-        area = abs(sum(cs[k].x * cs[(k + 1) % 4].y - cs[(k + 1) % 4].x * cs[k].y for k in range(4))) / 2.0
+        area = _polygon_area([(c.x, c.y) for c in cs])
         if area <= 1e-8:
             errors.append({"code": "GEOMETRY_INVALID", "message": "polygon area is too small", "object_index": i})
         if sum(1 for c in cs if c.v > 0) < 3:
@@ -163,16 +271,112 @@ def validate_geometry(objects: Sequence[ResolvedObject], width: int, height: int
         long_px = max(obj.w * width, obj.h * height)
         if long_px < 8.0:
             warnings.append({"code": "OBJECT_TOO_SMALL", "message": f"object long edge is only {long_px:.2f} source px", "object_index": i})
-        top_bottom = _dist(cs[0], cs[3]) + _dist(cs[1], cs[2])
-        left_right = _dist(cs[0], cs[1]) + _dist(cs[2], cs[3])
-        if top_bottom <= left_right * 1.05:
-            warnings.append({"code": "EDGE_PAIRING_SUSPECT", "message": "lt-rt/lb-rb should usually be the two long edges", "object_index": i})
+
+        # 角点方向语义：right 应指向图像 +x，down 应指向图像 +y（lt→lb→rb→rt）。
+        right = ((p[2][0] + p[3][0] - p[0][0] - p[1][0]) / 2.0, (p[2][1] + p[3][1] - p[0][1] - p[1][1]) / 2.0)
+        down = ((p[1][0] + p[2][0] - p[0][0] - p[3][0]) / 2.0, (p[1][1] + p[2][1] - p[0][1] - p[3][1]) / 2.0)
+        rlen = math.hypot(*right)
+        dlen = math.hypot(*down)
+        order_info: dict[str, Any] = {
+            "right": [round(right[0], 3), round(right[1], 3)],
+            "down": [round(down[0], 3), round(down[1], 3)],
+            "right_len_px": round(rlen, 3),
+            "down_len_px": round(dlen, 3),
+        }
+        all_visible = all(c.v == 2 for c in cs)
+        if all_visible:
+            if rlen > corner_min_vector_px and dlen > corner_min_vector_px:
+                right_cos = abs(right[0]) / rlen
+                down_cos = abs(down[1]) / dlen
+                order_info["right_x_cos"] = round(right_cos, 4)
+                order_info["down_y_cos"] = round(down_cos, 4)
+                if right[0] < 0 and down[1] < 0 and right_cos >= corner_axis_min_cos and down_cos >= corner_axis_min_cos:
+                    errors.append({
+                        "code": "CORNER_ORDER_CONFLICT",
+                        "message": "corner order looks rotated 180 degrees (right points left and down points up); re-check lt→lb→rb→rt at the light-bar short-edge midpoints",
+                        "object_index": i,
+                        **order_info,
+                    })
+                elif right[0] < 0 or down[1] < 0 or right_cos < corner_axis_min_cos or down_cos < corner_axis_min_cos:
+                    warnings.append({
+                        "code": "CORNER_ORDER_AMBIGUOUS",
+                        "message": "corner order direction is oblique or partially reversed; re-check the four light-bar short-edge midpoints before submitting",
+                        "object_index": i,
+                        **order_info,
+                    })
+            else:
+                warnings.append({
+                    "code": "CORNER_ORDER_AMBIGUOUS",
+                    "message": "object is too small to verify corner orientation from geometry alone",
+                    "object_index": i,
+                    **order_info,
+                })
+        else:
+            warnings.append({
+                "code": "CORNER_ORDER_AMBIGUOUS",
+                "message": "not all four corners are fully visible (v=2); corner orientation cannot be fully verified",
+                "object_index": i,
+                **order_info,
+            })
+
+        top_bottom = _dist(cs[0], cs[3], width, height) + _dist(cs[1], cs[2], width, height)
+        left_right = _dist(cs[0], cs[1], width, height) + _dist(cs[2], cs[3], width, height)
+        if left_right > 0 and top_bottom <= left_right * edge_pairing_suspect_ratio:
+            warnings.append({
+                "code": "EDGE_PAIRING_SUSPECT",
+                "message": "lt-rt/lb-rb should usually be the two longer horizontal edges; check the light-bar short-edge midpoints",
+                "object_index": i,
+                "top_bottom_px": round(top_bottom, 3),
+                "left_right_px": round(left_right, 3),
+            })
         if any(c.x <= 1e-9 or c.x >= 1 - 1e-9 or c.y <= 1e-9 or c.y >= 1 - 1e-9 for c in cs):
             warnings.append({"code": "BOUNDARY_CLAMPED", "message": "one or more corners lie on the image boundary", "object_index": i})
+
         for j in range(i):
             other = objects[j]
-            if (other.color_id, other.vehicle_id) == (obj.color_id, obj.vehicle_id) and _bbox_iou(other, obj) > 0.95:
-                errors.append({"code": "DUPLICATE_OBJECT", "message": f"object[{i}] duplicates object[{j}]", "object_index": i})
+            other_p = pixel_points[j]
+            mean_d, max_d, _shift = _corner_alignment(p, other_p)
+            same_label = (other.color_id, other.vehicle_id) == (obj.color_id, obj.vehicle_id)
+            if max_d <= _EXACT_GEOMETRY_TOL_PX:
+                if same_label:
+                    errors.append({
+                        "code": "DUPLICATE_OBJECT",
+                        "message": f"object[{i}] duplicates object[{j}]",
+                        "object_index": i,
+                        "duplicate_index": j,
+                    })
+                else:
+                    errors.append({
+                        "code": "LABEL_CONFLICT",
+                        "message": f"object[{i}] and object[{j}] share the same quadrilateral but conflict on color/vehicle",
+                        "object_index": i,
+                        "conflict_index": j,
+                        "label": {"color_id": obj.color_id, "vehicle_id": obj.vehicle_id},
+                        "conflicting_label": {"color_id": other.color_id, "vehicle_id": other.vehicle_id},
+                    })
+                continue
+            if not same_label:
+                iou = _polygon_iou(p, other_p)
+                short_edge = _short_edge(p)
+                if iou >= _APPROX_IOU_MIN and mean_d <= _APPROX_CORNER_DIST_RATIO * short_edge:
+                    warnings.append({
+                        "code": "LABEL_CONFLICT_SUSPECT",
+                        "message": f"object[{i}] and object[{j}] nearly coincide but conflict on color/vehicle; human review recommended",
+                        "object_index": i,
+                        "conflict_index": j,
+                        "polygon_iou": round(iou, 4),
+                        "mean_corner_distance_px": round(mean_d, 3),
+                        "short_edge_px": round(short_edge, 3),
+                        "label": {"color_id": obj.color_id, "vehicle_id": obj.vehicle_id},
+                        "conflicting_label": {"color_id": other.color_id, "vehicle_id": other.vehicle_id},
+                    })
+            elif _bbox_iou(obj, other, width, height) > 0.95:
+                errors.append({
+                    "code": "DUPLICATE_OBJECT",
+                    "message": f"object[{i}] duplicates object[{j}]",
+                    "object_index": i,
+                    "duplicate_index": j,
+                })
     return errors, warnings
 
 

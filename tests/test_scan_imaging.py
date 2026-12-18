@@ -62,7 +62,7 @@ def test_scan_presets_and_grid_dimensions(w, h, preset, cols, rows):
     assert plan.max_tiles == 48
     long_expected = {"standard": 800, "highres": 1024, "highres_4k": 1280, "ultra": 1280}[preset]
     assert plan.preset.tile_long_side == long_expected
-    return_expected = 1280 if preset == "standard" else 1600
+    return_expected = {"standard": 800, "highres": 1024, "highres_4k": 1280, "ultra": 1280}[preset]
     assert plan.preset.return_long_side == return_expected
 
 

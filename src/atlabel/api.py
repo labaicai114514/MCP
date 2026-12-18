@@ -52,6 +52,7 @@ class ViewRequest(StrictModel):
 class PreviewRequest(StrictModel):
     claim_id: str
     objects: list[dict[str, Any]] = Field(default_factory=list)
+    include_image: bool = True
 
 
 class SubmitRequest(StrictModel):
@@ -77,10 +78,43 @@ class ReviewRequest(StrictModel):
     expected_revision: int | None = None
 
 
+class BatchClaimRequest(StrictModel):
+    strategy: Literal["auto", "first", "rework"] = "auto"
+    limit: int = 1
+    lease_seconds: int | None = None
+    max_images: int = 16
+    max_bytes: int = 6_000_000
+    actor: str | None = None
+    model: str | None = None
+    run_id: str | None = None
+
+
+class BatchViewRequest(StrictModel):
+    requests: list[dict[str, Any]] = Field(min_length=1, max_length=12)
+    max_bytes: int = 6_000_000
+
+
+class BatchPreviewRequest(StrictModel):
+    requests: list[dict[str, Any]] = Field(min_length=1, max_length=8)
+    include_image: bool = True
+    max_bytes: int = 6_000_000
+
+
+class BatchSubmitRequest(StrictModel):
+    requests: list[dict[str, Any]] = Field(min_length=1, max_length=8)
+
+
 def _with_image(payload: dict[str, Any], image_bytes: bytes) -> dict[str, Any]:
     out = dict(payload)
     out["image_mime"] = "image/jpeg"
     out["image_base64"] = base64.b64encode(image_bytes).decode("ascii")
+    return out
+
+
+def _with_images(payload: dict[str, Any], images: list[bytes]) -> dict[str, Any]:
+    out = dict(payload)
+    out["image_mime"] = "image/jpeg"
+    out["images_base64"] = [base64.b64encode(image).decode("ascii") for image in images]
     return out
 
 
@@ -103,9 +137,14 @@ def schema_payload() -> dict[str, Any]:
         "colors": {str(k): {"name": COLOR_NAMES[k], "zh": COLOR_NAMES_ZH[k]} for k in COLOR_NAMES},
         "vehicles": {str(k): {"name": VEHICLE_NAMES[k], "zh": VEHICLE_NAMES_ZH[k]} for k in VEHICLE_NAMES},
         "corner_order": list(CORNER_NAMES),
+        "corner_semantics": "四个角点为两条灯条短边中点：lt=左灯条上端短边中点，lb=左灯条下端，rb=右灯条下端，rt=右灯条上端；lt-rt/lb-rb 是横向长边。一个对象=同一块装甲板的中央面板（数字/图案，1-4 看数字，0/5/6 按结构）+ 左右成对灯条，不要把不同装甲板的灯条连在一起。",
         "review_reasons": list(REVIEW_REASONS),
         "image_unusable_sub_reasons": list(IMAGE_UNUSABLE_SUBREASONS),
         "discard_reasons": list(DISCARD_REASONS),
+        "batch_limits": {
+            "claim_items": 4, "view_regions": 12, "preview_items": 8, "submit_items": 8,
+            "default_max_images": 16, "default_max_bytes": 6_000_000,
+        },
         "error_codes": {code: {"message": msg, "http_status": http} for code, (msg, http) in ERROR_CODES.items()},
     }
 
@@ -219,8 +258,41 @@ def create_app(project: Project, *, mount_mcp: bool = True, web_dir: str | Path 
 
     @app.post("/api/items/{item_id}/preview")
     def create_preview(item_id: str, req: PreviewRequest) -> dict[str, Any]:
-        payload, image = workflow.preview_annotation(project, item_id, req.claim_id, req.objects)
-        return _with_image(payload, image)
+        payload, image = workflow.preview_annotation(
+            project, item_id, req.claim_id, req.objects, include_image=req.include_image
+        )
+        return _with_image(payload, image) if image is not None else payload
+
+    @app.post("/api/batches/claim")
+    def create_annotation_batch(req: BatchClaimRequest) -> dict[str, Any]:
+        payload, images = workflow.get_annotation_batch(
+            project,
+            strategy=req.strategy,
+            limit=req.limit,
+            lease_seconds=req.lease_seconds,
+            max_images=req.max_images,
+            max_bytes=req.max_bytes,
+            actor=req.actor,
+            model=req.model,
+            run_id=req.run_id,
+        )
+        return _with_images(payload, images)
+
+    @app.post("/api/batches/views")
+    def create_view_batch(req: BatchViewRequest) -> dict[str, Any]:
+        payload, images = workflow.view_regions_batch(project, req.requests, max_bytes=req.max_bytes)
+        return _with_images(payload, images)
+
+    @app.post("/api/batches/previews")
+    def create_preview_batch(req: BatchPreviewRequest) -> dict[str, Any]:
+        payload, images = workflow.preview_batch(
+            project, req.requests, include_image=req.include_image, max_bytes=req.max_bytes
+        )
+        return _with_images(payload, images)
+
+    @app.post("/api/batches/submits")
+    def create_submit_batch(req: BatchSubmitRequest) -> dict[str, Any]:
+        return workflow.submit_batch(project, req.requests)
 
     @app.post("/api/items/{item_id}/submit")
     def create_submission(item_id: str, req: SubmitRequest) -> dict[str, Any]:

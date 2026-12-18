@@ -17,18 +17,19 @@ class ScanSettings(BaseModel):
     standard_max_pixels: int = Field(2_000_000, ge=1)
     standard_tile_long_side: int = Field(800, ge=64, le=4096)
     standard_overlap: float = Field(0.20, ge=0.0, lt=0.9)
-    standard_return_long_side: int = Field(1280, ge=256, le=1600)
+    standard_return_long_side: int = Field(800, ge=256, le=1600)
     # 高分辨率档：2MP < 像素 <= 9MP；长边 >= 3840 时使用 4K 分块边长
     highres_max_pixels: int = Field(9_000_000, ge=1)
     highres_tile_long_side: int = Field(1024, ge=64, le=4096)
     highres_4k_long_side: int = Field(3840, ge=256)
     highres_4k_tile_long_side: int = Field(1280, ge=64, le=4096)
     highres_overlap: float = Field(0.20, ge=0.0, lt=0.9)
-    highres_return_long_side: int = Field(1600, ge=256, le=1600)
+    highres_return_long_side: int = Field(1024, ge=256, le=1600)
+    highres_4k_return_long_side: int = Field(1280, ge=256, le=1600)
     # 超大图档：像素 > 9MP
     ultra_tile_long_side: int = Field(1280, ge=64, le=4096)
     ultra_overlap: float = Field(0.20, ge=0.0, lt=0.9)
-    ultra_return_long_side: int = Field(1600, ge=256, le=1600)
+    ultra_return_long_side: int = Field(1280, ge=256, le=1600)
     # 精细档：项目显式配置 mode=fine，或用于 >9MP 的精细模式
     fine_tile_long_side: int = Field(800, ge=512, le=800)
     fine_overlap: float = Field(0.25, ge=0.25, le=0.30)
@@ -81,6 +82,10 @@ class ProjectConfig(BaseModel):
     small_object_px: float = Field(48.0, gt=0.0, le=2048.0)
     small_object_min_view_px: float = Field(160.0, gt=0.0, le=1600.0)
     small_object_margin: float = Field(0.15, ge=0.0, lt=1.0)
+    # 角点方向与边长配对校验阈值（2026-12-18 初始标定值，写入规范版本）
+    corner_order_min_vector_px: float = Field(4.0, gt=0.0, le=256.0)
+    corner_order_axis_min_cos: float = Field(0.7, gt=0.0, le=1.0)
+    edge_pairing_suspect_ratio: float = Field(0.75, gt=0.0, le=1.0)
     scan: ScanSettings = Field(default_factory=ScanSettings)
     split: SplitSettings = Field(default_factory=SplitSettings)
     limits: ImageLimits = Field(default_factory=ImageLimits)
@@ -98,6 +103,7 @@ class ProjectConfig(BaseModel):
         for side in (
             self.scan.standard_return_long_side,
             self.scan.highres_return_long_side,
+            self.scan.highres_4k_return_long_side,
             self.scan.ultra_return_long_side,
             self.scan.fine_return_long_side,
         ):

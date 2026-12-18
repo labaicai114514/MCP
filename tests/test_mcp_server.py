@@ -37,7 +37,7 @@ def resource_text(result):
     return result.contents[0].text
 
 
-async def test_registration_exposes_only_the_eight_public_tools(project):
+async def test_registration_exposes_only_the_twelve_public_tools(project):
     server = build_mcp_server(LocalBackend(project))
     async with Client(server) as client:
         tools = (await client.list_tools()).tools
@@ -46,6 +46,7 @@ async def test_registration_exposes_only_the_eight_public_tools(project):
         assert set(names) == {
             "project_status", "claim_items", "get_item", "scan_plan",
             "view_image", "preview_annotation", "submit_annotation", "confirm_discard",
+            "get_annotation_batch", "view_regions_batch", "preview_batch", "submit_batch",
         }
         for tool in tools:
             assert tool.description and len(tool.description) > 10
@@ -54,6 +55,11 @@ async def test_registration_exposes_only_the_eight_public_tools(project):
         assert set(schemas["claim_items"]["properties"]) == {"kind", "limit", "lease_seconds"}
         assert set(schemas["view_image"]["properties"]) == {"item_id", "claim_id", "region", "max_side", "grid"}
         assert set(schemas["preview_annotation"]["required"]) == {"item_id", "claim_id", "objects"}
+        assert "include_image" in set(schemas["preview_annotation"]["properties"])
+        assert set(schemas["get_annotation_batch"]["properties"]) == {"strategy", "limit", "lease_seconds", "max_images", "max_bytes"}
+        assert set(schemas["view_regions_batch"]["properties"]) == {"requests", "max_bytes"}
+        assert set(schemas["preview_batch"]["properties"]) == {"requests", "include_image", "max_bytes"}
+        assert set(schemas["submit_batch"]["properties"]) == {"requests"}
         assert set(schemas["submit_annotation"]["required"]) == {
             "item_id", "claim_id", "expected_revision", "submission_id", "objects",
         }
@@ -82,7 +88,7 @@ async def test_in_process_claim_view_preview_submit_flow(project, tmp_path):
 
         plan = text_payload(await client.call_tool("scan_plan", {"item_id": item_id}))
         assert plan["ok"] is True and plan["tile_count"] == 4 and len(plan["tiles"]) == 4
-        assert plan["preset"]["return_long_side"] == 1280
+        assert plan["preset"]["return_long_side"] == 800
 
         full_res = await client.call_tool("view_image", {"item_id": item_id, "claim_id": claim_id})
         blocks = image_blocks(full_res)
@@ -287,3 +293,96 @@ async def test_stdio_bridge_forwards_to_daemon_and_attaches_env_metadata(project
     assert stored["actor"] == "stdio-agent"
     assert stored["model"] == "vision-stdio"
     assert stored["run_id"] == "run-stdio"
+
+
+async def test_mcp_batch_tools_local_flow_and_image_ordering(project, tmp_path):
+    ingest_named(project, tmp_path, {"a.jpg": (640, 480, (10, 20, 30)), "b.jpg": (640, 480, (40, 50, 60))})
+    server = build_mcp_server(LocalBackend(project, actor="batch-local", model="m-local", run_id="r-local"))
+    obj = box_object(0.2, 0.2, 0.6, 0.5, color=1, vehicle=1)
+    async with Client(server) as client:
+        claimed_res = await client.call_tool(
+            "get_annotation_batch", {"strategy": "first", "limit": 2, "max_images": 16, "max_bytes": 6000000}
+        )
+        blocks = image_blocks(claimed_res)
+        assert len(blocks) == 2 and all(b.mime_type == "image/jpeg" for b in blocks)
+        assert all(base64.b64decode(b.data)[:2] == b"\xff\xd8" for b in blocks)
+        claimed = text_payload(claimed_res)
+        assert claimed["ok"] is True and claimed["claimed"] == 2
+        assert [m["image_index"] for m in claimed["images"]] == [0, 1]
+        items = claimed["items"]
+        assert all(it["coverage_complete"] is True and it["error"] is None for it in items)
+
+        prev_res = await client.call_tool("preview_batch", {
+            "requests": [
+                {"item_id": it["item_id"], "claim_id": it["claim_id"], "objects": [obj]} for it in items
+            ],
+            "include_image": False,
+        })
+        assert image_blocks(prev_res) == []
+        prev = text_payload(prev_res)
+        assert prev["ok"] is True and prev["succeeded"] == 2 and prev["images"] == []
+        assert all(r["can_submit"] is True and r["image_included"] is False for r in prev["results"])
+
+        view_res = await client.call_tool("view_regions_batch", {
+            "requests": [{"item_id": items[0]["item_id"], "claim_id": items[0]["claim_id"], "region": [0.0, 0.0, 0.5, 0.5]}]
+        })
+        assert len(image_blocks(view_res)) == 1
+        view_payload = text_payload(view_res)
+        assert view_payload["succeeded"] == 1 and view_payload["results"][0]["ok"] is True
+
+        submits = {
+            "requests": [
+                {
+                    "item_id": it["item_id"], "claim_id": it["claim_id"], "expected_revision": 0,
+                    "submission_id": f"mcp-batch-{i}", "objects": [obj],
+                }
+                for i, it in enumerate(items)
+            ]
+        }
+        sub_res = await client.call_tool("submit_batch", submits)
+        assert image_blocks(sub_res) == []
+        sub = text_payload(sub_res)
+        assert sub["succeeded"] == 2 and all(r["ok"] is True for r in sub["results"])
+        replay = text_payload(await client.call_tool("submit_batch", submits))
+        assert replay["results"] == sub["results"]
+        detail = workflow.get_item(project, items[0]["item_id"])
+        assert detail["item"]["status"] == "pending_review"
+        assert detail["claims"][0]["actor"] == "batch-local" and detail["claims"][0]["run_id"] == "r-local"
+
+
+async def test_http_backend_batch_roundtrip(project, tmp_path):
+    ingest_named(project, tmp_path, {"a.jpg": (640, 480, (10, 20, 30)), "b.jpg": (640, 480, (40, 50, 60))})
+    app = create_app(project, mount_mcp=False)
+    backend = HttpBackend(
+        "http://atlabel.test", actor="http-batch", model="vision-x", run_id="run-hb",
+        transport=httpx.ASGITransport(app=app),
+    )
+    obj = box_object(0.2, 0.2, 0.6, 0.5, color=1, vehicle=1)
+    payload, images = await backend.get_annotation_batch(strategy="first", limit=2)
+    assert payload["claimed"] == 2 and len(images) == 2 == len(payload["images"])
+    assert "images_base64" not in payload and "image_mime" not in payload
+    items = payload["items"]
+    assert all(it["coverage_complete"] is True for it in items)
+
+    prev, prev_images = await backend.preview_batch(
+        [{"item_id": it["item_id"], "claim_id": it["claim_id"], "objects": [obj]} for it in items],
+        include_image=False,
+    )
+    assert prev_images == [] and prev["images"] == [] and prev["succeeded"] == 2
+    assert all(r["can_submit"] is True and r["image_included"] is False for r in prev["results"])
+
+    view_payload, view_images = await backend.view_regions_batch(
+        [{"item_id": items[0]["item_id"], "claim_id": items[0]["claim_id"], "region": [0.0, 0.0, 0.5, 0.5]}]
+    )
+    assert len(view_images) == 1 and view_payload["succeeded"] == 1
+    assert "images_base64" not in view_payload
+
+    sub = await backend.submit_batch(
+        [{
+            "item_id": it["item_id"], "claim_id": it["claim_id"], "expected_revision": 0,
+            "submission_id": f"http-batch-{i}", "objects": [obj],
+        } for i, it in enumerate(items)]
+    )
+    assert sub["succeeded"] == 2 and all(r["ok"] is True for r in sub["results"])
+    detail = await backend.get_item(items[0]["item_id"])
+    assert detail["claims"][0]["actor"] == "http-batch" and detail["claims"][0]["run_id"] == "run-hb"

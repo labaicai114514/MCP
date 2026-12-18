@@ -108,7 +108,7 @@ def test_duplicate_object_is_rejected_and_small_or_tall_object_warns():
     errs, warns = validate_geometry([t], 1280, 1024)
     assert errs == []
     codes = {w["code"] for w in warns}
-    assert {"OBJECT_TOO_SMALL", "FEW_VISIBLE_CORNERS", "EDGE_PAIRING_SUSPECT"} <= codes
+    assert {"OBJECT_TOO_SMALL", "FEW_VISIBLE_CORNERS", "CORNER_ORDER_AMBIGUOUS"} <= codes
 
     tall = [(0.45, 0.45, 2), (0.45, 0.55, 2), (0.47, 0.55, 2), (0.47, 0.45, 2)]
     (h,) = resolve_objects([raw_obj(corners=tall)], {})

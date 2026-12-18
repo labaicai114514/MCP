@@ -97,7 +97,7 @@ def test_save_config_refreshes_guideline_and_store(tmp_path):
     text = get_guideline(p)["text"]
     assert text == expected
     assert (p.root / "guideline.md").read_text(encoding="utf-8") == expected
-    for token in [">= 25%", ">= 120", "最多 3 轮自动返工", "默认 1024px，最大 1280px", "max_side=1280", "max_side 用 1280", "约 10 倍"]:
+    for token in [">= 25%", ">= 120", "最多 3 轮自动返工", "默认 1024px，最大 1280px", "view_default_max_side=1024", "约 10 倍", "返回图长边 >= 120px"]:
         assert token in text
     for stale in ["最多 2 轮", "max_side=1600", "默认 1280px，最大 1600px", "max_side 用 1600", "约 14 倍", ">= 15%"]:
         assert stale not in text
@@ -119,7 +119,7 @@ def test_save_config_refreshes_guideline_and_store(tmp_path):
     assert get_guideline(p)["text"] == expected
 
     default_text = render_guideline(ProjectConfig(name="demo"))
-    for token in ["最多 2 轮自动返工", "默认 1280px，最大 1600px", "max_side=1600", "约 14 倍", ">= 15%", ">= 160"]:
+    for token in ["最多 2 轮自动返工", "默认 1280px，最大 1600px", "约 14 倍", ">= 15%", ">= 160", "返回图长边 >= 160px", "返回上限 800px"]:
         assert token in default_text
 
 

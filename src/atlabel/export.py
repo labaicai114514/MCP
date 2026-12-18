@@ -364,7 +364,12 @@ def export_dataset(project: Project, include_empty: bool = False, export_id: str
             resolved = resolve_objects(resolve_input, {})
         except ContractError as exc:
             raise AppError("EXPORT_INVALID", f"accepted revision of {item['item_id']} is invalid: {exc.message}", {"item_id": item["item_id"]}) from exc
-        errors, _warnings = validate_geometry(resolved, item["width"], item["height"])
+        errors, _warnings = validate_geometry(
+            resolved, item["width"], item["height"],
+            corner_min_vector_px=project.config.corner_order_min_vector_px,
+            corner_axis_min_cos=project.config.corner_order_axis_min_cos,
+            edge_pairing_suspect_ratio=project.config.edge_pairing_suspect_ratio,
+        )
         if errors:
             raise AppError("EXPORT_INVALID", f"accepted revision of {item['item_id']} fails geometry validation", {"item_id": item["item_id"], "errors": errors})
         selected.append({**entry, "objects": resolved})
