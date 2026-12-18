@@ -95,7 +95,7 @@ atlabel 把原始图片制作为可训练的装甲板标注数据集：单进程
 
 ## MCP 接入
 
-服务端固定暴露 12 个工具：单张工具 project_status、claim_items、get_item、scan_plan、view_image、preview_annotation、submit_annotation、confirm_discard，以及批量工具 get_annotation_batch、view_regions_batch、preview_batch、submit_batch；3 个资源：atlabel://guideline、atlabel://schema、atlabel://project；2 个提示：annotate-next、reannotate-rejected。业务错误以文本 JSON 返回（ok:false，error.code/message/fix/details），不是 MCP 协议错误。批量上限：单次认领 1–4 条、max_images 默认 16（上限 64）、max_bytes 默认 6,000,000（上限 64,000,000）、view_regions_batch 1–12 项、preview_batch/submit_batch 1–8 项；逐项隔离失败，未返回的 pending/超预算图片不记录覆盖。HTTP REST 对应 /api/batches/claim、/api/batches/views、/api/batches/previews、/api/batches/submits。
+服务端固定暴露 12 个工具：单张工具 project_status、claim_items、get_item、scan_plan、view_image、preview_annotation、submit_annotation、confirm_discard，以及批量工具 get_annotation_batch、view_regions_batch、preview_batch、submit_batch；3 个资源：atlabel://guideline、atlabel://schema、atlabel://project；2 个提示：annotate-next、reannotate-rejected。业务错误以文本 JSON 返回（ok:false，error.code/message/fix/details），不是 MCP 协议错误。批量上限：单次认领 1–4 条、max_images 默认 16（上限 64）、max_bytes 默认 6,000,000（上限 64,000,000）、view_regions_batch 1–12 项、preview_batch/submit_batch 1–8 项；同一次 get_annotation_batch 认领的整组条目应合并为一次 preview_batch 与一次 submit_batch（不要逐项调用，规范/提示词/playbook 已同步）。逐项隔离失败，未返回的 pending/超预算图片不记录覆盖。HTTP REST 对应 /api/batches/claim、/api/batches/views、/api/batches/previews、/api/batches/submits。
 
 方式 A：Streamable HTTP（守护进程内置，推荐）
 
@@ -163,8 +163,26 @@ agent 的完整操作规范、二次审查流程与错误恢复见 harness/playb
     # 端到端验收（20 张多分辨率图：MCP 标注 -> 人工接受 -> 导出 -> 独立校验）
     .\.venv\Scripts\python.exe -m pytest tests/test_end_to_end.py -q
 
-    # 固定基准集协议对比脚本（single vs batch；只输出实测耗时/字节等，不伪造 Token 或收益）
+    # 固定基准集协议对比脚本（single vs batch；batch 协议按整组合并 view/preview/submit）
     .\.venv\Scripts\python.exe scripts\benchmark_baseline.py --help
+
+    # 真实视觉模型 Token 基准（20 张固定清单；单张 vs 批量；凭据运行时读取，不写日志/文件）
+    .\.venv\Scripts\python.exe scripts\benchmark_baseline.py freeze --project E:\标注项目 `
+        --manifest test-artifacts\model_bench_20\manifest.json --limit 20 --seed atlabel-benchmark-v1
+    .\.venv\Scripts\python.exe scripts\benchmark_model.py prepare --source-project E:\标注项目 `
+        --manifest test-artifacts\model_bench_20\manifest.json --work-dir test-artifacts\model_bench_20\work
+    .\.venv\Scripts\python.exe scripts\benchmark_model.py run `
+        --project test-artifacts\model_bench_20\work\single_project `
+        --manifest test-artifacts\model_bench_20\manifest.json `
+        --run-dir test-artifacts\model_bench_20\runs\single --protocol single --run-id bench20-single
+    .\.venv\Scripts\python.exe scripts\benchmark_model.py run `
+        --project test-artifacts\model_bench_20\work\batch_project `
+        --manifest test-artifacts\model_bench_20\manifest.json `
+        --run-dir test-artifacts\model_bench_20\runs\batch --protocol batch --batch-size 4 --run-id bench20-batch
+    .\.venv\Scripts\python.exe scripts\benchmark_model.py compare `
+        --single test-artifacts\model_bench_20\runs\single --batch test-artifacts\model_bench_20\runs\batch
+
+说明：benchmark_model 用 MCP 工具循环驱动真实 OpenAI-compatible 视觉模型（默认读取本机 MCode config 的 custom_provider.commandcode，可用 --provider/--model/--mcode-config 覆盖）；每条都提交 objects=[]，只量化协议流程（claim/看图/预览/提交）与工具/图片 Token 开销，不代表标注质量。Token 取自 API usage（缺失记 null），费用未提供单价时记 null；输出 model_calls.jsonl、tools.jsonl、conversations.jsonl、items.jsonl、run.json、summary.json，compare 生成 comparison.json。脚本会校验运行后全部条目为 pending_review 且无活跃 claim。
 
 ## 上游兼容性验证（可选，由人工在 armor-ulm 环境执行）
 

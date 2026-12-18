@@ -43,7 +43,7 @@ DEFAULT_URL = "http://127.0.0.1:8765"
 SERVER_INSTRUCTIONS = (
     "atlabel 装甲板标注服务：先读取 atlabel://guideline 与 atlabel://schema。"
     "单张用 claim_items → scan_plan → view_image(全图 + 全部分块 + 最小必要放大) → preview_annotation → submit_annotation；"
-    "多张优先 get_annotation_batch → view_regions_batch 补图 → preview_batch → submit_batch。"
+    "多张优先 get_annotation_batch → view_regions_batch 补图 → preview_batch → submit_batch；同批认领的条目必须合并为一次 preview_batch 与一次 submit_batch，不要逐项调用。"
     "只标同一块装甲板的中央面板 + 左右成对灯条；四个角点是两条灯条短边中点（lt→lb→rb→rt）；"
     "小目标只用达到闸门所需的最小 max_side；preview 只在最终检查时调用，不要为了读取 min_region 提前 preview。"
     "rework 任务先看驳回原因并重新看图；没有任务时停止。服务端不运行任何模型，也不提供导出、删除、接受或审核工具。"
@@ -580,7 +580,7 @@ def build_mcp_server(backend: Any):
     @mcp.tool(
         name="preview_batch",
         description=(
-            "批量最终检查（1-8 项）：每项含 item_id、claim_id、objects、可选 include_image。逐项隔离失败，"
+            "批量最终检查（1-8 项）：同批认领的条目应合并为一次调用；每项含 item_id、claim_id、objects、可选 include_image。逐项隔离失败，"
             "返回预览摘要（errors、warnings、evidence 含覆盖/低清明细/小目标放大、objects_digest、can_submit）与可选叠加图，"
             "图片按 payload.images[].image_index 顺序排在文本前。include_image=false 不渲染图片，节省 token；"
             "可以只对最终确认的对象调用。提交对象必须与最近一次成功预览摘要一致。"
@@ -601,7 +601,7 @@ def build_mcp_server(backend: Any):
     @mcp.tool(
         name="submit_batch",
         description=(
-            "批量提交（1-8 项）：每项含 item_id、claim_id、expected_revision、submission_id、objects、可选 notes。"
+            "批量提交（1-8 项）：同批认领的条目应合并为一次调用；每项含 item_id、claim_id、expected_revision、submission_id、objects、可选 notes。"
             "逐项隔离成功或失败并返回 error.code/message/fix/details；内容相同的 submission_id 重放返回首次成功响应，不产生重复修订；"
             "内容变更需重新预览并换新 submission_id。"
         ),
@@ -658,8 +658,8 @@ def build_mcp_server(backend: Any):
             "多张优先 get_annotation_batch(strategy='auto', limit=2~4, max_images=16, max_bytes=6000000) 一次领取并取图："
             "逐项看返回的全图与分块（pending_images 未计入覆盖，用 view_regions_batch 补取；"
             "low_resolution_views 用 retry_max_side 补看）。对候选局部放大时只用达到小目标闸门所需的最小 max_side，"
-            "不要为了读取 min_region 提前 preview。全部对象确定后调用 preview_batch（最终检查，可 include_image=true）核对叠加、"
-            "errors、warnings、can_submit；需要改对象就重新预览，最后用 submit_batch 提交（expected_revision=当前修订，"
+            "不要为了读取 min_region 提前 preview。全部对象确定后，整组只调用一次 preview_batch（最终检查，可 include_image=true，组内全部条目放进同一个 requests）核对叠加、"
+            "errors、warnings、can_submit；需要改对象就重新预览整组，最后整组只调用一次 submit_batch 提交（expected_revision=当前修订，"
             "submission_id=新的唯一值）。单张可用 claim_items→scan_plan→view_image→preview_annotation→submit_annotation。"
             "禁止跳过全图或分块，禁止提交与最近一次成功预览不一致的对象。"
         )
@@ -672,7 +672,7 @@ def build_mcp_server(backend: Any):
             "对每条 rework 任务：先读上次人工驳回记录 last_rejection 的 reason_code、sub_reasons 与 note，"
             "再从原图重新执行全图 → 全部分块 → 局部放大（不能只改旧修订的一个字段），也可用 get_annotation_batch 一次重新取图。"
             "只有 last_rejection.reason_code 为 IMAGE_UNUSABLE 且本 claim 重新看完全图和全部分块后才可 confirm_discard；"
-            "否则 preview_batch/preview_annotation 后 submit_batch/submit_annotation。"
+            "否则 preview_batch/preview_annotation 后 submit_batch/submit_annotation；同批认领的整组条目合并为一次 preview_batch 与一次 submit_batch。"
         )
 
     return mcp

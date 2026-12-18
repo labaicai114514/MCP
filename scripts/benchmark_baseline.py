@@ -8,6 +8,10 @@ Subcommands:
 Notes:
 - run mutates the project (claims, views, previews, submissions). Point it at a
   scratch project whose queued image sha256 set equals the manifest.
+- batch protocol merges pending views across the claimed group (<=12 requests per
+  call) and issues ONE preview_batch + ONE submit_batch for the whole group (<=8
+  items per call) instead of per-item calls; single protocol keeps strict per-item
+  tool calls.
 - Client token counts and prices are unavailable here and are recorded as null,
   never as zero.
 """
@@ -272,9 +276,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "preview_bytes": preview_bytes, "revision_no": submitted["revision_no"],
             })
 
+    batch_groups = 0
+
     def run_batch() -> None:
+        nonlocal batch_groups
         batch_size = max(1, min(4, int(args.batch_size)))
         while True:
+            group_call_start = len(calls)
             started = time.perf_counter()
             claimed, images = workflow.get_annotation_batch(
                 project, strategy="auto", limit=batch_size, max_images=int(args.max_images),
@@ -286,86 +294,153 @@ def cmd_run(args: argparse.Namespace) -> int:
             )
             if not claimed["items"]:
                 break
+            batch_groups += 1
+            group_started = time.perf_counter()
             claimed_items = claimed["items"]
+            states: dict[str, dict[str, Any]] = {}
             for entry in claimed_items:
                 item_id = entry["item_id"]
-                claim_id = entry["claim_id"]
-                item_started = time.perf_counter()
-                images_count = len(entry.get("images", []))
-                image_bytes = sum(
-                    meta["image_bytes"] for meta in claimed.get("images", []) if meta.get("item_id") == item_id
+                states[item_id] = {
+                    "entry": entry,
+                    "images": len(entry.get("images", [])),
+                    "image_bytes": sum(
+                        int(meta.get("image_bytes", 0))
+                        for meta in claimed.get("images", [])
+                        if meta.get("item_id") == item_id
+                    ),
+                    "pending": list(entry.get("pending_images", [])),
+                    "preview_bytes": 0,
+                    "revision_no": None,
+                }
+
+            # 1) pending_images 跨条目合并补取：每次最多 12 个区域请求。
+            pending_queue: list[dict[str, Any]] = []
+            for entry in claimed_items:
+                item_id = entry["item_id"]
+                for p in states[item_id]["pending"]:
+                    pending_queue.append({
+                        "item_id": item_id,
+                        "claim_id": entry["claim_id"],
+                        "region": p["region"],
+                        "max_side": p.get("max_side"),
+                        "grid": False,
+                    })
+            while pending_queue:
+                chunk, pending_queue = pending_queue[:12], pending_queue[12:]
+                started = time.perf_counter()
+                viewed, vimages = workflow.view_regions_batch(project, chunk, max_bytes=int(args.max_bytes))
+                record(
+                    "view_regions_batch", started, viewed, sum(len(b) for b in vimages),
+                    extra={
+                        "item_ids": sorted({req["item_id"] for req in chunk}),
+                        "requested": len(chunk), "returned": len(vimages),
+                    },
                 )
-                pending = list(entry.get("pending_images", []))
-                failed = False
-                while pending:
-                    chunk, pending = pending[:8], pending[8:]
-                    reqs = [
-                        {
-                            "item_id": item_id, "claim_id": claim_id,
-                            "region": p["region"], "max_side": p.get("max_side"), "grid": False,
-                        }
-                        for p in chunk
-                    ]
-                    started = time.perf_counter()
-                    viewed, vimages = workflow.view_regions_batch(project, reqs, max_bytes=int(args.max_bytes))
-                    record(
-                        "view_regions_batch", started, viewed, sum(len(b) for b in vimages), item_id=item_id,
-                        extra={"requested": len(reqs), "returned": len(vimages)},
+                for meta in viewed.get("images", []):
+                    iid = meta.get("item_id")
+                    raw_idx = meta.get("image_index")
+                    idx = int(raw_idx) if isinstance(raw_idx, int) else -1
+                    if iid in states and 0 <= idx < len(vimages):
+                        states[iid]["images"] += 1
+                        states[iid]["image_bytes"] += len(vimages[idx])
+                for res in viewed["results"]:
+                    if res.get("ok"):
+                        continue
+                    code = (res.get("error") or {}).get("code")
+                    if code == "BUDGET_EXCEEDED":
+                        retry_req = chunk[res["index"]]
+                        started = time.perf_counter()
+                        retry_payload, retry_images = workflow.view_regions_batch(
+                            project, [retry_req], max_bytes=min(64_000_000, max(int(args.max_bytes), 8_000_000))
+                        )
+                        record(
+                            "view_regions_batch_retry", started, retry_payload,
+                            sum(len(b) for b in retry_images),
+                            extra={"item_ids": [retry_req["item_id"]]},
+                        )
+                        retry_res = retry_payload["results"][0]
+                        if not retry_res.get("ok"):
+                            raise RuntimeError(
+                                f"view retry failed for {retry_req['item_id']}: {retry_res.get('error')}"
+                            )
+                        states[retry_req["item_id"]]["images"] += len(retry_images)
+                        states[retry_req["item_id"]]["image_bytes"] += sum(len(b) for b in retry_images)
+                        continue
+                    raise RuntimeError(
+                        f"view_regions_batch failed for {res.get('item_id')}: {res.get('error')}"
                     )
-                    images_count += len(vimages)
-                    image_bytes += sum(len(b) for b in vimages)
-                    for res in viewed["results"]:
-                        if res.get("ok"):
-                            continue
-                        code = (res.get("error") or {}).get("code")
-                        if code == "BUDGET_EXCEEDED":
-                            retry_req = reqs[res["index"]]
-                            started = time.perf_counter()
-                            retry_payload, retry_images = workflow.view_regions_batch(
-                                project, [retry_req], max_bytes=min(64_000_000, max(int(args.max_bytes), 8_000_000))
-                            )
-                            record(
-                                "view_regions_batch_retry", started, retry_payload,
-                                sum(len(b) for b in retry_images), item_id=item_id,
-                            )
-                            if not retry_payload["results"][0].get("ok"):
-                                raise RuntimeError(f"view retry failed for {item_id}: {retry_payload['results'][0]}")
-                            images_count += len(retry_images)
-                            image_bytes += sum(len(b) for b in retry_images)
-                            continue
-                        raise RuntimeError(f"view_regions_batch failed for {item_id}: {res.get('error')}")
-                    if entry.get("coverage_complete") is False:
-                        failed = True
-                # Claim event coverage summary reflects only the initial batch images; verify via preview.
-                preview_req = [{
-                    "item_id": item_id, "claim_id": claim_id, "objects": [], "include_image": bool(args.preview_image),
-                }]
-                started = time.perf_counter()
-                prev_payload, prev_images = workflow.preview_batch(
-                    project, preview_req, include_image=bool(args.preview_image), max_bytes=int(args.max_bytes)
-                )
-                preview_bytes = sum(len(b) for b in prev_images)
-                record("preview_batch", started, prev_payload, preview_bytes, item_id=item_id)
-                prev_res = prev_payload["results"][0]
-                if not prev_res.get("ok"):
-                    raise RuntimeError(f"preview failed for {item_id}: {prev_res.get('error')}")
-                if not prev_res.get("can_submit"):
-                    raise RuntimeError(f"preview cannot submit for {item_id}: {prev_res.get('evidence')}")
-                started = time.perf_counter()
-                submitted = workflow.submit_batch(project, [{
-                    "item_id": item_id, "claim_id": claim_id, "expected_revision": entry["current_revision"],
-                    "submission_id": f"{run_id}-{item_id}-0", "objects": [], "notes": "benchmark baseline",
-                }])
-                record("submit_batch", started, submitted, item_id=item_id)
-                sub_res = submitted["results"][0]
-                if not sub_res.get("ok"):
-                    raise RuntimeError(f"submit failed for {item_id}: {sub_res.get('error')}")
+
+            # 2) 整组一次 preview_batch（1-8 项；组宽 <= batch_size <= 4）。
+            preview_requests = [
+                {
+                    "item_id": entry["item_id"], "claim_id": entry["claim_id"],
+                    "objects": [], "include_image": bool(args.preview_image),
+                }
+                for entry in claimed_items
+            ]
+            started = time.perf_counter()
+            prev_payload, prev_images = workflow.preview_batch(
+                project, preview_requests, include_image=bool(args.preview_image), max_bytes=int(args.max_bytes)
+            )
+            record(
+                "preview_batch", started, prev_payload, sum(len(b) for b in prev_images),
+                extra={
+                    "item_ids": [entry["item_id"] for entry in claimed_items],
+                    "requested": len(preview_requests), "returned": len(prev_images),
+                },
+            )
+            for meta in prev_payload.get("images", []):
+                iid = meta.get("item_id")
+                idx = meta.get("image_index")
+                if iid in states and isinstance(idx, int) and 0 <= idx < len(prev_images):
+                    states[iid]["preview_bytes"] += len(prev_images[idx])
+            for res in prev_payload["results"]:
+                iid = res.get("item_id")
+                if not res.get("ok"):
+                    raise RuntimeError(f"preview failed for {iid}: {res.get('error')}")
+                evidence = res.get("evidence") or {}
+                if not evidence.get("coverage_complete"):
+                    raise RuntimeError(
+                        f"coverage incomplete for {iid}: {evidence.get('low_resolution_views')}"
+                    )
+                if not res.get("can_submit"):
+                    raise RuntimeError(f"preview cannot submit for {iid}: {evidence}")
+
+            # 3) 整组一次 submit_batch（1-8 项）。
+            submit_requests = [
+                {
+                    "item_id": entry["item_id"], "claim_id": entry["claim_id"],
+                    "expected_revision": entry["current_revision"],
+                    "submission_id": f"{run_id}-{entry['item_id']}-0",
+                    "objects": [], "notes": "benchmark baseline",
+                }
+                for entry in claimed_items
+            ]
+            started = time.perf_counter()
+            submitted = workflow.submit_batch(project, submit_requests)
+            record(
+                "submit_batch", started, submitted,
+                extra={
+                    "item_ids": [entry["item_id"] for entry in claimed_items],
+                    "requested": len(submit_requests), "succeeded": submitted.get("succeeded"),
+                },
+            )
+            for res in submitted["results"]:
+                iid = res.get("item_id")
+                if not res.get("ok"):
+                    raise RuntimeError(f"submit failed for {iid}: {res.get('error')}")
+                if iid in states:
+                    states[iid]["revision_no"] = res["revision_no"]
+            group_wall_ms = round((time.perf_counter() - group_started) * 1000.0, 3)
+            group_calls = len(calls) - group_call_start
+            for entry in claimed_items:
+                item_id = entry["item_id"]
+                state = states[item_id]
                 item_results.append({
                     "item_id": item_id, "width": entry["width"], "height": entry["height"],
-                    "wall_ms": round((time.perf_counter() - item_started) * 1000.0, 3),
-                    "images": images_count, "image_bytes": image_bytes,
-                    "preview_bytes": preview_bytes, "revision_no": sub_res["revision_no"],
-                    "calls": 1 + len(entry.get("pending_images", [])) + 2,
+                    "wall_ms": group_wall_ms, "calls": group_calls, "calls_attribution": "shared_group",
+                    "images": state["images"], "image_bytes": state["image_bytes"],
+                    "preview_bytes": state["preview_bytes"], "revision_no": state["revision_no"],
                 })
 
     if args.protocol == "batch":
@@ -387,6 +462,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         "items_processed": len(item_results),
         "total_wall_ms": total_wall_ms,
         "total_calls": len(calls),
+        "call_counts": _counts(c["call"] for c in calls),
+        "batch_groups": batch_groups if args.protocol == "batch" else None,
         "total_images": sum(int(r["images"]) for r in item_results),
         "total_image_bytes": total_image_bytes,
         "total_preview_bytes": sum(int(r.get("preview_bytes", 0)) for r in item_results),
@@ -424,6 +501,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "max_images": int(args.max_images),
         "max_bytes": int(args.max_bytes),
         "preview_image": bool(args.preview_image),
+        "batch_merge": args.protocol == "batch",
         "model": args.model or None,
         "prompt_version": args.prompt_version or None,
         "config": cfg.model_dump(mode="json"),

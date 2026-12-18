@@ -17,7 +17,7 @@
 8. 角点顺序固定 lt → lb → rb → rt（左上 → 左下 → 右下 → 右上），按图像坐标（y 向下）。四个点是灯条短边中点，不是灯条/面板外缘四角；像素空间方向校验：right=((p2+p3)-(p0+p1))/2 应指向 +x，down=((p1+p2)-(p0+p3))/2 应指向 +y；四角 v=2 且两向量足够长时若 right.x<0 且 down.y<0 且轴占比达阈值会以 CORNER_ORDER_CONFLICT 拒绝，倾斜/单方向反向/截断/遮挡会给 CORNER_ORDER_AMBIGUOUS 告警供复核。框由服务端按四角 AABB 计算，不要提交 cx/cy/w/h；四角都必须给出，v 取 0（不可见）/ 1（被遮挡）/ 2（完全可见）。出画或不可定位的角点由你夹紧到 [0,1] 图像边界并记 v=0 后再提交；服务端不会自动夹紧，越界坐标会以 OBJECT_INVALID 拒绝。
 9. 颜色 id：0 红、1 蓝、2 灰。车辆 id：0 哨兵、1 一号、2 二号、3 三号、4 四号、5 前哨站、6 基地。颜色以灯条/装甲板发光颜色为准（灰=失去颜色，如熄灭或击毁）；1–4 号车辆看中央面板数字，哨兵/前哨站/基地没有数字，按结构、尺寸、安装位置区分。不确定时放大看清再定，仍无法确定时选最可能值并在 notes 里说明。
 10. 没有目标也要提交空对象列表（objects=[]）交给人工复核；只有人工最近一次驳回原因为 IMAGE_UNUSABLE 时，二次审查 claim 才能 confirm_discard。
-11. 批量优先：多张任务用 get_annotation_batch 一次认领并取图（limit 1–4、max_images 默认 16、max_bytes 默认 6,000,000）；返回图片按 payload.images[].image_index 从 0 起顺序排列。pending_images 未计入覆盖，必须用 view_regions_batch 补取；被字节预算挡下的请求返回 BUDGET_EXCEEDED，不返回图片、不记录覆盖（预算按请求顺序结算），缩小批次或提高 max_bytes 后重发。不要在预算不足时偷偷降低分辨率。
+11. 批量优先：多张任务用 get_annotation_batch 一次认领并取图（limit 1–4、max_images 默认 16、max_bytes 默认 6,000,000）；返回图片按 payload.images[].image_index 从 0 起顺序排列。pending_images 未计入覆盖，必须用 view_regions_batch 补取；被字节预算挡下的请求返回 BUDGET_EXCEEDED，不返回图片、不记录覆盖（预算按请求顺序结算），缩小批次或提高 max_bytes 后重发。不要在预算不足时偷偷降低分辨率。**同批合并**：同一次 get_annotation_batch 认领的整组条目要作为一个整体处理——pending_images 跨条目合并用 view_regions_batch 补取（每次最多 12 项）；最终检查用一次 preview_batch 覆盖整组（最多 8 项）；提交用一次 submit_batch 覆盖整组（最多 8 项）。不要逐项调用 preview_batch / submit_batch。
 12. 没有可认领任务就停止并汇报；不要空转轮询，不要重复提交已成功的任务。
 
 ## 2. 连接服务
@@ -83,8 +83,8 @@ stdio 客户端配置示例（Windows 下请把 command 写成安装后的 atlab
 | confirm_discard(item_id, claim_id, reason_code, note=None) | 仅 rework claim 且最近一次人工驳回为 IMAGE_UNUSABLE 时可用；之后再提交会被拒绝 |
 | get_annotation_batch(strategy="auto", limit=1, lease_seconds=None, max_images=16, max_bytes=6000000) | 短事务认领 1–4 条后并行渲染全图与分块图；按 max_images 先缩小批宽、按 max_bytes 返回图片。返回前 N 个 content 为图片（按 payload.images[].image_index 顺序），最后是文本清单（batch_id、每项 claim/scan_plan/images/pending_images/coverage/low_resolution_views/error、预算与耗时）。pending_images 未计入覆盖 |
 | view_regions_batch(requests, max_bytes=6000000) | 1–12 项，每项 item_id、claim_id、可选 region/max_side/grid；逐项隔离失败，成功项独立 view_id + 覆盖进度；超预算项不返回图片、不记录覆盖并返回 BUDGET_EXCEEDED（按请求顺序结算） |
-| preview_batch(requests, include_image=True, max_bytes=6000000) | 1–8 项，每项 item_id、claim_id、objects、可选 include_image；逐项最终检查并返回摘要与可选叠加图；图片因预算省略时仍记录预览摘要（image_included=false，image_omitted_reason=byte_budget） |
-| submit_batch(requests) | 1–8 项，每项 item_id、claim_id、expected_revision、submission_id、objects、可选 notes；逐项隔离成功/失败；相同 submission_id 与相同内容重放返回首次成功响应，不产生重复修订 |
+| preview_batch(requests, include_image=True, max_bytes=6000000) | 1–8 项，每项 item_id、claim_id、objects、可选 include_image；同批认领条目应合并为一次调用；逐项最终检查并返回摘要与可选叠加图；图片因预算省略时仍记录预览摘要（image_included=false，image_omitted_reason=byte_budget） |
+| submit_batch(requests) | 1–8 项，每项 item_id、claim_id、expected_revision、submission_id、objects、可选 notes；同批认领条目应合并为一次调用；逐项隔离成功/失败；相同 submission_id 与相同内容重放返回首次成功响应，不产生重复修订 |
 
 说明：view_image、preview_annotation 以及批量取图/预览/补图成功时会把对应 claim 的租约重置为 now + lease_seconds；submit_annotation / submit_batch 成功会提交修订并关闭对应 claim，confirm_discard 成功也会关闭 claim。长时间只思考不看图会导致租约过期，过期后需要重新认领。批量上限：单次认领 1–4 条，max_images 上限 64，max_bytes 上限 64,000,000，请求体 JSON ≤ 2,000,000 字节；超限返回 INVALID_ARGUMENT 或逐项 BUDGET_EXCEEDED。
 
@@ -114,8 +114,8 @@ stdio 客户端配置示例（Windows 下请把 command 写成安装后的 atlab
    - 判断是否小目标：原图对象长边 < project_status().small_object.px（默认 48px）。
    - 常规对象：用整图归一化坐标（px / 原图宽高，6 位小数）写 corners 与 color_id、vehicle_id，不带 view_id；或在看过的放大/分块视图上用该 view_id 与视图局部坐标提交。
    - 小目标：自行按规则 6 计算 min_region（也可直接用错误/evidence 返回的 min_region）与 suggested_max_side，只请求所需的最小 max_side（例如 view_regions_batch 或 view_image）；得到 view_id 与 region_px 后，角点改成视图局部坐标 x=(原图 px - region_px[0]) / (region_px[2] - region_px[0])、y 同理（6 位小数），对象带 view_id。不要为了拿 min_region 提前 preview。
-4. 最终检查：全部对象确定后调用 preview_batch（或单张 preview_annotation）；需要看叠加时 include_image=true，仅核对摘要时可 false。检查 errors、warnings、evidence（coverage_complete、low_resolution_views、small_objects_ok、insufficient_zoom）与 can_submit。errors 非空或 can_submit=false → 按错误修正后重新预览；改过对象必须重新预览。
-5. 提交：can_submit=true 后调用 submit_batch（或单张 submit_annotation），每项带 expected_revision（首次为 0；二次审查用当前修订号）、新的唯一 submission_id（建议 "运行编号-item_id-r修订号-序号"，最长 128 字符）、与最近一次成功预览完全一致的对象与简短 notes。批量结果逐项检查：成功项 ok=true、status="pending_review"、label_lines 每行 18 列且颜色/车型一致；失败项保留 error.code/fix，按第 6 节恢复，不影响其他项。成功后该条目停止处理。
+4. 最终检查：全部对象确定后，batch 协议对整组只调用一次 preview_batch（把组内全部条目放进同一个 requests 数组，最多 8 项；单张回退用 preview_annotation）；需要看叠加时 include_image=true，仅核对摘要时可 false。检查 errors、warnings、evidence（coverage_complete、low_resolution_views、small_objects_ok、insufficient_zoom）与 can_submit。errors 非空或 can_submit=false → 按错误修正后重新预览整组；改过对象必须重新预览。
+5. 提交：can_submit=true 后，batch 协议对整组只调用一次 submit_batch（组内全部条目放进同一个 requests 数组，最多 8 项；单张回退用 submit_annotation），每项带 expected_revision（首次为 0；二次审查用当前修订号）、新的唯一 submission_id（建议 "运行编号-item_id-r修订号-序号"，最长 128 字符）、与最近一次成功预览完全一致的对象与简短 notes。批量结果逐项检查：成功项 ok=true、status="pending_review"、label_lines 每行 18 列且颜色/车型一致；失败项保留 error.code/fix，按第 6 节恢复，不影响其他项。成功后该条目停止处理。
 6. 没有可认领任务时停止，汇总：认领数、提交数、空目标数、confirm_discard 数、pending/低清补看次数、遇到的主要错误与处理。
 
 ## 5. 二次审查（rework）流程
